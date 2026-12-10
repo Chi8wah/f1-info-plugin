@@ -34,10 +34,10 @@ class MemeSendJobConfig(PluginConfigBase):
     group_id: str = Field(default="", description="目标群号或群 ID", json_schema_extra={"label": "目标群", "hint": "填写群号，机器人必须已有该群的会话"})
     # 旧配置没有模式字段，默认沿用原来的手动时间列表。
     schedule_mode: Literal["manual", "interval"] = Field(default="manual", description="发送时间 B 的配置方式", json_schema_extra={"label": "发送模式（manual 手动 / interval 时间段）", "hint": "只有选中的模式参与调度，另一种模式的配置会保留"})
-    times: list[str] = Field(default_factory=lambda: ["12:00"], description="手动模式的每天发送时间 B（北京时间）", json_schema_extra={"label": "手动模式：发送时间点", "hint": "仅 manual 模式生效；每项 HH:MM，每个时间只发一张"})
+    times: list[str] = Field(default_factory=lambda: ["12:00"], description="手动模式的每天发送时间 B（北京时间）", json_schema_extra={"label": "手动模式：发送时间点", "hint": "仅 manual 模式生效；每项 HH:MM，每个时间发送一条原帖的待发图片"})
     start_time: str = Field(default="11:00", description="时间段模式的开始时间（北京时间）", json_schema_extra={"label": "时间段模式：开始时间", "placeholder": "HH:MM（北京时间）", "hint": "仅 interval 模式生效；从这个时间开始发送"})
     end_time: str = Field(default="22:00", description="时间段模式的结束时间（北京时间）", json_schema_extra={"label": "时间段模式：结束时间", "placeholder": "HH:MM（北京时间）", "hint": "仅 interval 模式生效；早于开始时间表示次日，落在间隔上的结束时间也发送"})
-    interval_hours: int = Field(default=1, ge=1, le=24, strict=True, description="时间段内每隔多少小时发送一张", json_schema_extra={"label": "时间段模式：间隔小时（1～24）", "hint": "仅 interval 模式生效，填写整数；每天从开始时间重新起算"})
+    interval_hours: int = Field(default=1, ge=1, le=24, strict=True, description="时间段内两轮发送之间的小时数", json_schema_extra={"label": "时间段模式：间隔小时（1～24）", "hint": "仅 interval 模式生效，填写整数；每天从开始时间重新起算"})
 
     @field_validator("platform", "group_id")
     @classmethod
@@ -107,7 +107,7 @@ class MemeConfig(PluginConfigBase):
         default=7, ge=1, le=90, description="图片、帖子和任务明细的保留天数",
         json_schema_extra={"label": "图片有效期（天）", "hint": "图片按原帖发布时间计算，任务明细按结束时间计算。已尝试发送的图片哈希长期用于同群去重"},
     )
-    max_pending_per_group: int = Field(default=200, ge=1, le=10000, description="每群待发送图片上限，溢出时跳过最旧图片", json_schema_extra={"label": "每群队列上限"})
+    max_pending_per_group: int = Field(default=200, ge=1, le=10000, description="每群待发送图片上限，优先保留续发帖图片，其余按时间淘汰", json_schema_extra={"label": "每群队列上限"})
     max_storage_mb: int = Field(default=512, ge=1, le=102400, description="本地图片存储上限（MiB）", json_schema_extra={"label": "图片存储上限（MiB）"})
     max_image_mb: int = Field(default=10, ge=1, le=50, description="单张图片体积上限（MiB）", json_schema_extra={"label": "单图体积上限（MiB）"})
     send_order: Literal["oldest_first", "newest_first"] = Field(
@@ -116,7 +116,7 @@ class MemeConfig(PluginConfigBase):
         json_schema_extra={"label": "发送顺序", "hint": _SEND_ORDER_DESCRIPTION},
     )
     # SDK 不保留发送任务子项的 hint/description，频率建议集中在 send_jobs 的提示中。
-    send_jobs: list[MemeSendJobConfig] = Field(default_factory=list, description="按群配置的定时发送任务", json_schema_extra={"label": "发送任务", "hint": "添加平台、群号并选择手动时间点或时间段模式；建议在活跃时段每 1～2 小时或更久发送一张，减少机器人负荷；每群独立记录进度，按实际新增量和库存控制每日发送次数，空队列时跳过发送"})
+    send_jobs: list[MemeSendJobConfig] = Field(default_factory=list, description="按群配置的定时发送任务", json_schema_extra={"label": "发送任务", "hint": "添加平台、群号并选择手动时间点或时间段模式。每轮发送一条原帖的待发图片，每条消息最多 9 张。各群独立记录进度，空队列时跳过发送。"})
 
     @field_validator("accounts")
     @classmethod

@@ -7,13 +7,13 @@ from pathlib import Path
 from typing import Any
 
 import asyncio
-import base64
 import hashlib
 import time
 
 from .constants import BEIJING_TZ, MAISAKA_SELF_HISTORY_OPTIONS
 from .meme_client import FETCH_BUDGET_SECONDS, FxEmbedClient, MemeClientError
 from .meme_config import MemeConfig, MemeSendJobConfig
+from .meme_images import MAX_BATCH_IMAGES, encode_meme_image, image_send_limits
 from .meme_scheduler import MemeSchedulerMixin
 from .meme_store import SEND_FAILURE_DETAIL, MemeItemKey, MemeStorageFull, MemeStore
 
@@ -249,7 +249,7 @@ class MemeMixin(MemeSchedulerMixin):
         raise RuntimeError("发图接口返回了无法确认的结果")
 
     async def _meme_send(self, job: MemeSendJobConfig, due: datetime, config: MemeConfig) -> None:
-        # 每群每个 B 时段只领取一张，调用 SDK 后即结束这张图在本群的发送机会。
+        # 同一个群的多批消息顺序发送，配置停止时等待已经发起的那一批回执。
         lock = self._meme_send_locks.setdefault(job.target_key, asyncio.Lock())
         async with lock, self._meme_send_slots:
             if self._meme_stop.is_set() or not self._meme_enabled():
@@ -258,88 +258,100 @@ class MemeMixin(MemeSchedulerMixin):
             if not await self._meme_db("start_run", key, "send", job.target_key, due.timestamp()):
                 return
             self.ctx.logger.info("F1 Meme 发送检查：target=%s 计划时间=%s", job.target_key, due.strftime("%Y-%m-%d %H:%M:%S"))
-            if (datetime.now(BEIJING_TZ) - due).total_seconds() > 60:
-                await self._meme_db("finish_unstarted_run", key, "skipped", "时段已错过")
-                self.ctx.logger.warning("F1 Meme 发送跳过：target=%s 原因=时段已错过", job.target_key)
-                return
+            state, detail = "interrupted", ""
+            rpc_started = False
             try:
+                if (datetime.now(BEIJING_TZ) - due).total_seconds() > 60:
+                    state, detail = "skipped", "时段已错过"
+                    self.ctx.logger.warning("F1 Meme 发送跳过：target=%s 原因=%s", job.target_key, detail)
+                    return
                 stream_id = await self._meme_resolve_stream(job)
                 if not stream_id:
                     raise RuntimeError("未找到目标群的现有会话")
                 await self._meme_maintain(config)
                 if self._meme_stop.is_set() or not self._meme_enabled():
-                    await self._meme_db("finish_unstarted_run", key, "skipped", "发送前模块已停止")
-                    self.ctx.logger.info("F1 Meme 发送跳过：target=%s 原因=发送前模块已停止", job.target_key)
+                    state, detail = "skipped", "发送前模块已停止"
                     return
                 cutoff = time.time() - config.max_age_days * 86400
-                delivery = await self._meme_db(
+                deliveries = await self._meme_db(
                     "claim", job.target_key, key, config.source_names, cutoff, config.send_order == "newest_first",
                 )
-                if delivery is None:
-                    await self._meme_db("finish_unstarted_run", key, "empty", "没有有效待发送图片")
+                if not deliveries:
+                    state, detail = "empty", "没有有效待发送图片"
                     self.ctx.logger.info("F1 Meme 发送跳过：target=%s 原因=队列为空，没有有效待发送图片", job.target_key)
                     return
-                try:
-                    raw = await self._meme_db("read_image", delivery)
-                except (OSError, RuntimeError):
-                    await self._meme_db("mark_missing", delivery["digest"])
-                    raise
-                attribution = f"——by @{delivery['author_handle']}"
-                post_text = delivery["post_text"].strip()
-                caption = f"{post_text} {attribution}" if post_text else attribution
-                # 图文共用一次发送。文字在前，使 Replyer 截断历史时优先保留附文。
-                segments = [
-                    {"type": "text", "content": f"{caption}\n"},
-                    {"type": "image", "content": base64.b64encode(raw).decode("ascii")},
-                ]
+                post = deliveries[0]
+                attribution = f"——by @{post['author_handle']}"
+                caption = f"{post['post_text'].strip()} {attribution}".strip() + "\n"
+                batch_count = (len(deliveries) + MAX_BATCH_IMAGES - 1) // MAX_BATCH_IMAGES
                 send_hybrid = self.ctx.send.hybrid
-                ready = not self._meme_stop.is_set() and self._meme_enabled()
-                if ready:
-                    ready = await self._meme_db("begin_delivery", key)
-                if not ready or self._meme_stop.is_set() or not self._meme_enabled():
-                    detail = "发送条件已变化，未发起 RPC"
-                    await self._meme_db("finish_unstarted_run", key, "skipped", detail)
-                    self.ctx.logger.info("F1 Meme 发送跳过：target=%s 原因=%s", job.target_key, detail)
-                    return
-                self.ctx.logger.info("F1 Meme 发送开始：target=%s author=@%s image=%s", job.target_key, delivery["author_handle"], delivery["digest"][:12])
+                for batch_index, start in enumerate(range(0, len(deliveries), MAX_BATCH_IMAGES), start=1):
+                    if self._meme_stop.is_set() or not self._meme_enabled():
+                        state, detail = "skipped", "发送前模块已停止"
+                        return
+                    batch = deliveries[start:start + MAX_BATCH_IMAGES]
+                    text = caption if batch_index == 1 else f"续图（{batch_index}/{batch_count}）\n"
+                    segments = await self._meme_prepare_batch(batch, text)
+                    if self._meme_stop.is_set() or not self._meme_enabled():
+                        state, detail = "skipped", "发送前模块已停止"
+                        return
+                    ready = await self._meme_db("begin_delivery", key, [item["digest"] for item in batch])
+                    if not ready or self._meme_stop.is_set() or not self._meme_enabled():
+                        state, detail = "skipped", "发送条件已变化，未发起 RPC"
+                        return
+                    self.ctx.logger.info(
+                        "F1 Meme 发送开始：target=%s post=%s batch=%s/%s images=%s",
+                        job.target_key, post["post_id"], batch_index, batch_count, len(batch),
+                    )
+                    rpc_started = True
+                    result = await asyncio.wait_for(
+                        send_hybrid(
+                            segments,
+                            stream_id,
+                            return_details=True,
+                            timeout_ms=30000,
+                            **MAISAKA_SELF_HISTORY_OPTIONS,
+                        ),
+                        timeout=32,
+                    )
+                    sent, message_id = self._meme_send_result(result)
+                    state, detail = ("sent", "") if sent else ("failed", SEND_FAILURE_DETAIL)
+                    await self._meme_db("finish_delivery", key, state, message_id, detail)
+                    rpc_started = False
+                    if not sent:
+                        self.ctx.logger.warning("F1 Meme 发送失败：target=%s %s，已登记本批发送尝试", job.target_key, detail)
+                        return
+                    self.ctx.logger.info(
+                        "F1 Meme 发送成功：target=%s batch=%s/%s message_id=%s",
+                        job.target_key, batch_index, batch_count, message_id or "未返回",
+                    )
             except BaseException as exc:
                 interrupted = not isinstance(exc, Exception)
-                await asyncio.shield(self._meme_db(
-                    "finish_unstarted_run", key, "interrupted" if interrupted else "failed",
-                    str(exc) or type(exc).__name__,
-                ))
+                state = "interrupted" if interrupted else "failed"
+                if rpc_started:
+                    detail = f"发送结果不明：{type(exc).__name__}: {exc}"
+                else:
+                    detail = str(exc) or type(exc).__name__
+                self.ctx.logger.warning("F1 Meme 发送中断：target=%s %s", job.target_key, detail)
                 if interrupted:
                     raise
-                self.ctx.logger.warning("F1 Meme 发送准备失败：target=%s error=%s", job.target_key, exc)
-                return
+            finally:
+                # 只有已发起 RPC 且尚未结算的这批可能已送达，其余图片放回队列。
+                await self._meme_db("finish_send_run", key, state, detail, rpc_started)
+
+    async def _meme_prepare_batch(self, batch: list[dict[str, Any]], caption: str) -> list[dict[str, str]]:
+        limits = image_send_limits(caption, [item["size"] for item in batch])
+        # 文字在前，使 Replyer 截断历史时优先保留附文。
+        segments = [{"type": "text", "content": caption}]
+        for item, limit in zip(batch, limits, strict=True):
             try:
-                result = await asyncio.wait_for(
-                    send_hybrid(
-                        segments,
-                        stream_id,
-                        return_details=True,
-                        timeout_ms=30000,
-                        **MAISAKA_SELF_HISTORY_OPTIONS,
-                    ),
-                    timeout=32,
-                )
-                sent, message_id = self._meme_send_result(result)
-            except BaseException as exc:
-                # 调用已经可能到达平台，任何无法获得明确回执的异常都不能自动重发。
-                await asyncio.shield(self._meme_db(
-                    "finish_delivery", key, "uncertain", None, f"发送结果不明：{type(exc).__name__}: {exc}",
-                ))
-                if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
-                    raise
-                self.ctx.logger.warning("F1 Meme 发送结果不明：target=%s error=%s", job.target_key, exc)
-                return
-            await self._meme_db(
-                "finish_delivery", key, "sent" if sent else "failed", message_id, "" if sent else SEND_FAILURE_DETAIL,
-            )
-            if sent:
-                self.ctx.logger.info("F1 Meme 发送成功：target=%s author=@%s message_id=%s", job.target_key, delivery["author_handle"], message_id or "未返回")
-            else:
-                self.ctx.logger.warning("F1 Meme 发送失败：target=%s %s，已登记本群发送尝试", job.target_key, SEND_FAILURE_DETAIL)
+                raw = await self._meme_db("read_image", item)
+            except (OSError, RuntimeError):
+                await self._meme_db("mark_missing", item["digest"])
+                raise
+            encoded = await asyncio.to_thread(encode_meme_image, raw, limit)
+            segments.append({"type": "image", "content": encoded})
+        return segments
 
     async def _meme_status_text(self, stream_id: str) -> str:
         if not self._meme_enabled():
@@ -360,7 +372,7 @@ class MemeMixin(MemeSchedulerMixin):
         next_send = min(self._next_scheduled_run(value, now) for value in send_times)
         lines = ["F1 Meme 状态", f"待发送：{counts.get('pending', 0)} 张；结果不明：{counts.get('uncertain', 0)}；失败：{counts.get('failed', 0)}",
                  f"每账号每轮 X：{config.fetch_image_limit} 张", f"下次采集：{next_fetch:%m-%d %H:%M}；本群下次发送：{next_send:%m-%d %H:%M}（北京时间）",
-                 f"本群发送规则：{job.schedule_description}；每天 {len(send_times)} 次，每次一张",
+                 f"本群发送规则：{job.schedule_description}；每天 {len(send_times)} 次，每次一帖",
                  f"图片存储：{data['storage'] / 1024 / 1024:.2f}/{config.max_storage_mb} MiB"]
         statuses = {entry["source"]: entry for entry in data["sources"]}
         for source in config.source_names:

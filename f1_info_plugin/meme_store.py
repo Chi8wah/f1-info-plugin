@@ -52,7 +52,7 @@ class MemeStore:
         self.tmp.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3}:
+            if version not in {0, 1, 2, 3, 4}:
                 raise RuntimeError(f"不支持的 Meme 数据库版本：{version}")
             db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -86,7 +86,7 @@ class MemeStore:
                     target TEXT NOT NULL, digest TEXT NOT NULL,
                     state TEXT NOT NULL DEFAULT 'pending', published_at REAL NOT NULL,
                     media_index INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-                    message_id TEXT, error TEXT NOT NULL DEFAULT '',
+                    message_id TEXT, error TEXT NOT NULL DEFAULT '', run_key TEXT,
                     PRIMARY KEY (target, digest), FOREIGN KEY (digest) REFERENCES assets(digest)
                 );
                 CREATE INDEX IF NOT EXISTS deliveries_queue ON deliveries(target, state, published_at);
@@ -98,12 +98,19 @@ class MemeStore:
                     digest TEXT, added INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS runs_owner ON runs(kind,owner,scheduled_at DESC);
+                CREATE TABLE IF NOT EXISTS send_continuations (
+                    target TEXT PRIMARY KEY, source TEXT NOT NULL, post_id TEXT NOT NULL,
+                    FOREIGN KEY (source, post_id) REFERENCES posts(source, post_id) ON DELETE CASCADE
+                );
             """)
             db.execute("BEGIN IMMEDIATE")
             if "author_handle" not in {row["name"] for row in db.execute("PRAGMA table_info(posts)")}:
                 # 旧版只采集来源账号本人的图片，因此可用已保存的来源补齐历史署名。
                 db.execute("ALTER TABLE posts ADD COLUMN author_handle TEXT NOT NULL DEFAULT ''")
                 db.execute("UPDATE posts SET author_handle=source")
+            if "run_key" not in {row["name"] for row in db.execute("PRAGMA table_info(deliveries)")}:
+                db.execute("ALTER TABLE deliveries ADD COLUMN run_key TEXT")
+            db.execute("CREATE INDEX IF NOT EXISTS deliveries_run ON deliveries(run_key) WHERE run_key IS NOT NULL")
             # 与队列明细分开保存，图片和帖子清理后仍能按群去重发送尝试。
             db.execute("""CREATE TABLE IF NOT EXISTS sent_history (
                 target TEXT NOT NULL, digest BLOB NOT NULL,
@@ -111,10 +118,12 @@ class MemeStore:
             ) WITHOUT ROWID""")
             # 仅领取的图片可放回队列。已开始发送的图片可能已送达。
             db.execute("""UPDATE runs SET state=CASE WHEN kind='send' AND EXISTS(
-                SELECT 1 FROM deliveries d WHERE (d.target,d.digest)=(runs.owner,runs.digest) AND d.state='sending'
+                SELECT 1 FROM deliveries d WHERE d.state='sending'
+                    AND (d.run_key=runs.key OR (d.run_key IS NULL AND (d.target,d.digest)=(runs.owner,runs.digest)))
             ) THEN 'uncertain' ELSE 'interrupted' END, finished_at=? WHERE state='running'""", (time.time(),))
-            db.execute("UPDATE deliveries SET state='pending' WHERE state='preparing'")
-            db.execute("UPDATE deliveries SET state='uncertain', error='发送期间插件退出，结果不明' WHERE state='sending'")
+            db.execute("UPDATE deliveries SET state='pending',run_key=NULL WHERE state='preparing'")
+            db.execute("""UPDATE deliveries SET state='uncertain',run_key=NULL,
+                error='发送期间插件退出，结果不明' WHERE state='sending'""")
             if version < 3:
                 # 旧库曾按单条投递的发布时间跳过图片。保留仍有有效帖子关联的投递。
                 db.execute("UPDATE deliveries SET state='pending',error='' WHERE state='skipped' AND error='图片过期'")
@@ -133,7 +142,7 @@ class MemeStore:
                 WHERE state IN ('pending','failed') AND attempts>0 AND NOT EXISTS(
                     SELECT 1 FROM sent_history h WHERE h.target=deliveries.target AND h.digest=digest_bytes(deliveries.digest)
                 )""")
-            db.execute("PRAGMA user_version=3")
+            db.execute("PRAGMA user_version=4")
             for row in db.execute("SELECT digest,path FROM assets WHERE state='available'").fetchall():
                 if not self._asset_path(row["path"]).is_file():
                     db.execute("UPDATE assets SET state='missing',path='' WHERE digest=?", (row["digest"],))
@@ -198,21 +207,25 @@ class MemeStore:
         with self._db() as db:
             return db.execute("INSERT OR IGNORE INTO runs(key,kind,owner,scheduled_at,started_at) VALUES (?,?,?,?,?)", (key, kind, owner, scheduled_at, time.time())).rowcount == 1
 
-    def finish_unstarted_run(self, key: str, state: str, detail: str = "") -> None:
+    def finish_send_run(self, key: str, state: str, detail: str = "", rpc_started: bool = False) -> None:
         with self._db() as db:
-            delivery = db.execute("""SELECT d.target,d.digest,d.state FROM deliveries d
-                JOIN runs r ON (r.owner,r.digest)=(d.target,d.digest)
-                WHERE r.key=? AND r.kind='send' AND r.state='running' AND d.state IN ('preparing','sending')""", (key,)).fetchone()
-            if delivery is not None:
-                target, digest, delivery_state = delivery
-                # 调用方确认尚未调用 SDK。若已提交发送占位，也可以安全撤回。
-                reserved = delivery_state == "sending"
-                if reserved:
-                    db.execute("DELETE FROM sent_history WHERE target=? AND digest=?", (target, bytes.fromhex(digest)))
-                db.execute("""UPDATE deliveries SET state='pending',attempts=attempts-?
-                    WHERE target=? AND digest=?""", (int(reserved), target, digest))
-            db.execute("UPDATE runs SET state=?,detail=?,finished_at=? WHERE key=? AND state='running'",
-                       (state, detail[:500], time.time(), key))
+            if rpc_started:
+                updated = db.execute("""UPDATE deliveries SET state='uncertain',error=?,run_key=NULL
+                    WHERE run_key=? AND state='sending'""", (detail[:500], key)).rowcount
+                if updated:
+                    state = "uncertain"
+            else:
+                # SDK 尚未调用，撤销这一批的发送占位，保留此前已经结算的批次。
+                db.execute("""DELETE FROM sent_history WHERE (target,digest) IN (
+                    SELECT target,digest_bytes(digest) FROM deliveries WHERE run_key=? AND state='sending')""", (key,))
+                db.execute("""UPDATE deliveries SET state='pending',attempts=attempts-1,run_key=NULL
+                    WHERE run_key=? AND state='sending'""", (key,))
+            db.execute("UPDATE deliveries SET state='pending',run_key=NULL WHERE run_key=? AND state='preparing'", (key,))
+            if state == "sent":
+                db.execute("""DELETE FROM send_continuations WHERE target=(
+                    SELECT owner FROM runs WHERE key=? AND kind='send' AND state='running')""", (key,))
+            db.execute("""UPDATE runs SET state=?,detail=?,finished_at=?
+                WHERE key=? AND kind='send' AND state='running'""", (state, detail[:500], time.time(), key))
 
     def finish_fetch(self, key: str, source: str, pages: int, reason: str, error: str = "") -> int:
         with self._db() as db:
@@ -238,11 +251,16 @@ class MemeStore:
                 WHERE a.state='available' AND i.source IN ({source_sql}) AND p.published_at>=?
                 AND NOT EXISTS(SELECT 1 FROM sent_history h WHERE h.target=? AND h.digest=digest_bytes(a.digest))
                 GROUP BY a.digest""", [target, *sources, cutoff, target])
-            # 仅淘汰当前来源下最旧的待发项，保留已领取的图片。
-            overflow = db.execute(f"""SELECT d.digest FROM deliveries d WHERE d.target=? AND d.state='pending'
-                AND EXISTS(SELECT 1 FROM items i JOIN posts p USING(source,post_id)
-                    WHERE i.digest=d.digest AND i.source IN ({source_sql}) AND p.published_at>=?)
-                ORDER BY d.published_at DESC,d.media_index DESC,d.digest DESC LIMIT -1 OFFSET ?""", [target, *sources, cutoff, cap]).fetchall()
+            # 续发帖优先留在队列中，其余图片仍按原有的时间和容量规则淘汰。
+            overflow = db.execute(f"""SELECT d.digest FROM deliveries d
+                JOIN items i USING(digest) JOIN posts p USING(source,post_id)
+                LEFT JOIN send_continuations c ON c.target=d.target
+                WHERE d.target=? AND d.state='pending'
+                AND i.source IN ({source_sql}) AND p.published_at>=?
+                GROUP BY d.digest
+                ORDER BY MAX(CASE WHEN i.source=c.source AND i.post_id=c.post_id THEN 1 ELSE 0 END) DESC,
+                    d.published_at DESC,d.media_index DESC,d.digest DESC LIMIT -1 OFFSET ?""",
+                                  [target, *sources, cutoff, cap]).fetchall()
             db.executemany("UPDATE deliveries SET state='skipped',error='队列容量上限' WHERE target=? AND digest=?", [(target, row[0]) for row in overflow])
 
     def sync_targets(self, targets: list[str], sources: list[str], cutoff: float, cap: int) -> None:
@@ -343,27 +361,43 @@ class MemeStore:
                     temporary.unlink(missing_ok=True)
 
     def claim(self, target: str, run_key: str, sources: list[str], cutoff: float,
-              newest_first: bool = False) -> dict[str, Any] | None:
+              newest_first: bool = False) -> list[dict[str, Any]]:
         if not sources:
-            return None
+            return []
         direction = "DESC" if newest_first else "ASC"
         with self._db() as db:
-            # 按当前有效来源的原帖时间排序，正文和署名均来自选中的帖子，同帖图片保持索引顺序。
-            row = db.execute(f"""SELECT d.*,a.path,a.mime,a.size,p.author_handle,p.text AS post_text
+            if not db.execute("""SELECT 1 FROM runs
+                WHERE key=? AND kind='send' AND owner=? AND state='running' AND digest IS NULL
+                AND NOT EXISTS(SELECT 1 FROM deliveries WHERE target=runs.owner AND run_key IS NOT NULL)""",
+                              (run_key, target)).fetchone():
+                return []
+            # 优先续发中断的帖子，否则按配置选帖。一个文件在该帖出现多次时取首次位置。
+            rows = db.execute(f"""WITH ready AS (
+                SELECT d.digest,a.path,a.size,p.source,p.post_id,p.author_handle,p.text AS post_text,
+                    p.published_at,i.media_index
                 FROM deliveries d JOIN assets a USING(digest)
                 JOIN items i USING(digest) JOIN posts p USING(source,post_id)
                 WHERE d.target=? AND d.state='pending' AND a.state='available'
                 AND i.source IN ({self._placeholders(sources)}) AND p.published_at>=?
                 AND NOT EXISTS(SELECT 1 FROM sent_history h WHERE h.target=d.target AND h.digest=digest_bytes(d.digest))
-                ORDER BY p.published_at {direction},p.source,p.post_id,i.media_index,d.digest LIMIT 1""", [target, *sources, cutoff]).fetchone()
-            if row is None:
-                return None
-            if not db.execute("""UPDATE runs SET digest=?
-                WHERE key=? AND kind='send' AND owner=? AND state='running' AND digest IS NULL""",
-                (row["digest"], run_key, target)).rowcount:
-                return None
-            db.execute("UPDATE deliveries SET state='preparing' WHERE target=? AND digest=?", (target, row["digest"]))
-            return dict(row)
+            ), selected_post AS (
+                SELECT ready.source,ready.post_id FROM ready
+                LEFT JOIN send_continuations c ON c.target=?
+                ORDER BY (ready.source=c.source AND ready.post_id=c.post_id) DESC,
+                    ready.published_at {direction},ready.source,ready.post_id LIMIT 1
+            )
+            SELECT ready.digest,ready.path,ready.size,ready.source,ready.post_id,ready.author_handle,ready.post_text
+            FROM ready JOIN selected_post USING(source,post_id)
+            GROUP BY ready.digest ORDER BY MIN(ready.media_index),ready.digest""", [target, *sources, cutoff, target]).fetchall()
+            if not rows:
+                return []
+            db.execute("UPDATE runs SET digest=? WHERE key=?", (rows[0]["digest"], run_key))
+            db.executemany("UPDATE deliveries SET state='preparing',run_key=? WHERE target=? AND digest=?",
+                           [(run_key, target, row["digest"]) for row in rows])
+            db.execute("""INSERT INTO send_continuations(target,source,post_id) VALUES (?,?,?)
+                ON CONFLICT(target) DO UPDATE SET source=excluded.source,post_id=excluded.post_id""",
+                       (target, rows[0]["source"], rows[0]["post_id"]))
+            return [dict(row) for row in rows]
 
     def read_image(self, delivery: dict[str, Any]) -> bytes:
         with self._lock:
@@ -380,29 +414,28 @@ class MemeStore:
             db.execute("UPDATE assets SET state='missing',path='' WHERE digest=?", (digest,))
             db.execute("UPDATE items SET state='pending',attempts=0,error='本地图片缺失或损坏' WHERE digest=?", (digest,))
 
-    def begin_delivery(self, run_key: str) -> bool:
-        # 调用 SDK 前持久化唯一的发送占位。领取和读图都还不算尝试。
+    def begin_delivery(self, run_key: str, digests: list[str]) -> bool:
+        # 同一条消息里的图片一起登记发送尝试，已领取的后续批次仍处于准备状态。
+        if not digests:
+            return False
         with self._db() as db:
-            run = db.execute("SELECT owner,digest FROM runs WHERE key=? AND kind='send' AND state='running'", (run_key,)).fetchone()
-            if run is None or run["digest"] is None:
+            statuses = db.execute(f"""SELECT state,digest FROM deliveries WHERE run_key=?
+                AND (state='sending' OR digest IN ({self._placeholders(digests)}))""",
+                                  [run_key, *digests]).fetchall()
+            if len(statuses) != len(digests) or any(row["state"] != "preparing" for row in statuses):
                 return False
-            target, digest = run
-            if not db.execute("""UPDATE deliveries SET state='sending',attempts=attempts+1
-                WHERE target=? AND digest=? AND state='preparing'""", (target, digest)).rowcount:
-                return False
-            db.execute("INSERT INTO sent_history(target,digest) VALUES (?,?)", (target, bytes.fromhex(digest)))
+            db.executemany("""UPDATE deliveries SET state='sending',attempts=attempts+1
+                WHERE run_key=? AND digest=?""", [(run_key, digest) for digest in digests])
+            db.execute("""INSERT INTO sent_history(target,digest)
+                SELECT target,digest_bytes(digest) FROM deliveries WHERE run_key=? AND state='sending'""", (run_key,))
             return True
 
     def finish_delivery(self, run_key: str, state: str, message_id: str | None = None, error: str = "") -> None:
         if state not in {"sent", "failed", "uncertain"}:
             raise ValueError("不合法的 Meme 发送结果")
         with self._db() as db:
-            updated = db.execute("""UPDATE deliveries SET state=?,message_id=?,error=? WHERE state='sending'
-                AND (target,digest)=(SELECT owner,digest FROM runs WHERE key=? AND kind='send' AND state='running')""",
-                (state, message_id, error[:500], run_key)).rowcount
-            if updated:
-                db.execute("UPDATE runs SET state=?,finished_at=?,detail=? WHERE key=?",
-                           (state, time.time(), error[:500], run_key))
+            db.execute("""UPDATE deliveries SET state=?,message_id=?,error=?,run_key=NULL
+                WHERE run_key=? AND state='sending'""", (state, message_id, error[:500], run_key))
 
     def stats(self, target: str, sources: list[str], cutoff: float) -> dict[str, Any]:
         with self._db() as db:

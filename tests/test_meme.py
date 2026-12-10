@@ -16,12 +16,14 @@ import base64
 import hashlib
 import io
 import json
+import random
 import sqlite3
 import tempfile
 import time
 import unittest
 
 from maibot_sdk.config import generate_plugin_config_schema
+from PIL import Image
 
 from f1_info_plugin.config import F1InfoPluginConfig
 from f1_info_plugin.constants import BEIJING_TZ
@@ -29,12 +31,13 @@ from f1_info_plugin.core import F1InfoPlugin
 from f1_info_plugin.meme import MemeMixin
 from f1_info_plugin.meme_client import FxEmbedClient, MemeClientError, MemePage, MemePhoto, MemePost, validate_image_url
 from f1_info_plugin.meme_config import MemeConfig, MemeSendJobConfig
+from f1_info_plugin.meme_images import image_send_limits
 from f1_info_plugin.meme_store import MemeStorageFull, MemeStore
 from f1_info_plugin.scheduler import SchedulerMixin
 
 
 def jpeg(seed: str) -> bytes:
-    # 本模块校验字节格式与长度，不要求 Pillow 解码依赖。
+    # 普通发送路径直接使用采集到的字节。
     return b"\xff\xd8\xff" + seed.encode() + b"\xff\xd9"
 
 
@@ -84,6 +87,13 @@ class Harness(MemeMixin, SchedulerMixin):
 
 
 class MemeConfigTest(unittest.TestCase):
+    def test_send_budget_accounts_for_host_frame_limit(self) -> None:
+        sizes = [10 * 1024 * 1024] * 2
+        with patch.dict("os.environ", {"MAIBOT_HOST_VERSION": "1.4.6"}):
+            self.assertLess(sum(image_send_limits("正文", sizes)), sum(sizes))
+        with patch.dict("os.environ", {"MAIBOT_HOST_VERSION": "1.4.7"}):
+            self.assertEqual(image_send_limits("正文", sizes), sizes)
+
     def test_defaults_and_normalization(self) -> None:
         self.assertEqual(MemeConfig().fetch_image_limit, 30)
         self.assertEqual(MemeConfig().accounts, ["@f1trollofficial"])
@@ -366,13 +376,86 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         for offset in range(1, 5):
             await self.h._meme_send(job, self.due + timedelta(seconds=offset), self.h.meme)
         sent_segments = [call.args[0] for call in self.h.ctx.send.hybrid.await_args_list]
-        sent = [base64.b64decode(segments[1]["content"]) for segments in sent_segments]
-        expected = [*oldest.photos, *newest.photos, *middle.photos]
-        self.assertEqual(sent, [jpeg(photo.url) for photo in expected])
+        sent = [[base64.b64decode(segment["content"]) for segment in segments[1:]] for segments in sent_segments]
+        self.assertEqual(sent, [[jpeg(photo.url) for photo in item.photos] for item in (oldest, newest, middle)])
+        self.assertEqual(sent_segments[1][0]["content"], "较新的原帖 ——by @f1trollofficial\n")
+
+    async def test_qq_batches_at_nine_images_and_preserves_image_order(self) -> None:
+        first, second = post(1, 9), post(2, 12)
+        await self.collect([MemePage((second, first), None)])
+        job = self.h.meme.send_jobs[0]
+        self.h.ctx.send.hybrid.side_effect = [
+            {"sent": True, "message_id": message_id} for message_id in ("one", "two", "three")
+        ]
+        with patch("f1_info_plugin.meme_images._compress_image", side_effect=AssertionError("小图应直接发送")):
+            await self.h._meme_send(job, self.due, self.h.meme)
+            self.h.ctx.send.hybrid.assert_awaited_once()
+            await self.h._meme_send(job, self.due + timedelta(seconds=1), self.h.meme)
+        calls = [call.args[0] for call in self.h.ctx.send.hybrid.await_args_list]
+        expected = [first.photos, second.photos[:9], second.photos[9:]]
         self.assertEqual(
-            [segments[0]["content"] for segments in sent_segments[1:3]],
-            ["较新的原帖 ——by @f1trollofficial\n"] * 2,
+            [[base64.b64decode(segment["content"]) for segment in segments[1:]] for segments in calls],
+            [[jpeg(photo.url) for photo in photos] for photos in expected],
         )
+        self.assertEqual([segments[0]["content"] for segments in calls],
+                         ["meme ——by @f1trollofficial\n", "meme ——by @f1trollofficial\n", "续图（2/2）\n"])
+        self.assertEqual([(row["message_id"], row["count"]) for row in self.rows(
+            "SELECT message_id,COUNT(*) AS count FROM deliveries GROUP BY message_id ORDER BY MIN(published_at),COUNT(*) DESC"
+        )], [("one", 9), ("two", 9), ("three", 3)])
+
+    async def test_large_batch_compresses_only_for_delivery_and_keeps_small_image(self) -> None:
+        item = post(1, 2)
+        small = jpeg(item.photos[0].url)
+        with io.BytesIO() as output:
+            with Image.frombytes("RGB", (128, 128), random.Random(1).randbytes(128 * 128 * 3)) as image:
+                image.save(output, "PNG")
+            large = output.getvalue()
+        client = FakeClient([MemePage((item,), None)])
+        client.image.side_effect = [(small, "jpg", "image/jpeg"), (large, "png", "image/png")]
+        self.h._meme_client = client
+        await self.h._meme_fetch("f1trollofficial", self.due, self.h.meme)
+        budget = 8 * 1024
+        with patch("f1_info_plugin.meme_images._rpc_content_limit", return_value=budget):
+            await self.h._meme_send(self.h.meme.send_jobs[0], self.due, self.h.meme)
+
+        self.h.ctx.send.hybrid.assert_awaited_once()
+        caption, first, second = self.h.ctx.send.hybrid.await_args.args[0]
+        self.assertEqual(base64.b64decode(first["content"]), small)
+        self.assertLessEqual(sum(len(segment["content"].encode()) for segment in (caption, first, second)), budget)
+        compressed = base64.b64decode(second["content"])
+        self.assertLess(len(compressed), len(large))
+        with Image.open(io.BytesIO(compressed)) as image:
+            image.verify()
+        self.assertEqual({path.read_bytes() for path in self.h.store.images.iterdir()}, {large, small})
+
+    async def test_later_batch_timeout_resumes_only_unsent_images_after_restart(self) -> None:
+        item = post(1, 20)
+        await self.collect([MemePage((item,), None)])
+        job = self.h.meme.send_jobs[0]
+        self.h.ctx.send.hybrid.side_effect = [{"sent": True, "message_id": "first"}, TimeoutError("lost receipt")]
+        await self.h._meme_send(job, self.due, self.h.meme)
+        self.assertEqual(self.h.ctx.send.hybrid.await_count, 2)
+        self.assertEqual(
+            [tuple(row) for row in self.rows("SELECT state,attempts FROM deliveries ORDER BY media_index")],
+            [("sent", 1)] * 9 + [("uncertain", 1)] * 9 + [("pending", 0)] * 2,
+        )
+        self.assertEqual(self.rows("SELECT state FROM runs WHERE kind='send'")[0][0], "uncertain")
+        self.assertEqual(len(self.rows("SELECT * FROM sent_history")), 18)
+
+        self.h._meme_store = MemeStore(self.h.store.root)
+        self.h.store.initialize()
+        self.h.meme.send_order = "newest_first"
+        self.h.meme.max_pending_per_group = 20
+        await self.collect([MemePage((post(2, 20),), None)], offset=1)
+        self.h.ctx.send.hybrid.side_effect = None
+        self.h.ctx.send.hybrid.reset_mock()
+        await self.h._meme_send(job, self.due + timedelta(seconds=1), self.h.meme)
+        self.h.ctx.send.hybrid.assert_awaited_once()
+        segments = self.h.ctx.send.hybrid.await_args.args[0]
+        self.assertEqual([base64.b64decode(segment["content"]) for segment in segments[1:]],
+                         [jpeg(photo.url) for photo in item.photos[18:]])
+        self.assertEqual(len(self.rows("SELECT * FROM sent_history")), 20)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM deliveries WHERE state='pending'")[0][0], 18)
 
     async def test_send_includes_saved_caption_and_author_with_image_in_one_message(self) -> None:
         saved_post = replace(post(1), author_handle="F1TrollOfficial", text="  aabbcc 🏎️\n第二行  ")
@@ -401,10 +484,13 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.h.store.database)) as db, db:
             db.execute("ALTER TABLE posts DROP COLUMN author_handle")
             db.execute("DROP TABLE sent_history")
+            db.execute("DROP TABLE send_continuations")
+            db.execute("DROP INDEX deliveries_run")
+            db.execute("ALTER TABLE deliveries DROP COLUMN run_key")
             db.execute("PRAGMA user_version=1")
         self.h.store.initialize()
         self.h.store.initialize()
-        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 3)
+        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 4)
         self.assertEqual(self.rows("SELECT author_handle FROM posts")[0][0], "f1trollofficial")
         self.assertEqual(len(list(self.h.store.images.iterdir())), 1)
         await self.h._meme_send(self.h.meme.send_jobs[0], self.due, self.h.meme)
@@ -593,9 +679,9 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.h.store.has_empty_queue(targets, sources, time.time() + 86400))
         self.assertTrue(self.h.store.has_empty_queue(targets, ["another"], 0))
         self.h.store.start_run("inflight", "send", targets[0], self.due.timestamp())
-        delivery = self.h.store.claim(targets[0], "inflight", sources, 0)
+        delivery, = self.h.store.claim(targets[0], "inflight", sources, 0)
         self.assertFalse(self.h.store.has_empty_queue(targets, sources, 0))
-        self.assertTrue(self.h.store.begin_delivery("inflight"))
+        self.assertTrue(self.h.store.begin_delivery("inflight", [delivery["digest"]]))
         self.assertFalse(self.h.store.has_empty_queue(targets, sources, 0))
         self.h.store.mark_missing(delivery["digest"])
         self.assertTrue(self.h.store.has_empty_queue(targets, sources, 0))
@@ -774,13 +860,14 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         await self.collect([page([1])], limit=1)
         job = self.h.meme.send_jobs[0]
         self.h.store.start_run("inflight", "send", job.target_key, self.due.timestamp())
-        self.h.store.claim(job.target_key, "inflight", self.h.meme.source_names, 0)
+        delivery, = self.h.store.claim(job.target_key, "inflight", self.h.meme.source_names, 0)
         self.h.store.cleanup(time.time() + 86400)
         self.assertEqual(len(list(self.h.store.images.iterdir())), 1)
-        self.assertTrue(self.h.store.begin_delivery("inflight"))
+        self.assertTrue(self.h.store.begin_delivery("inflight", [delivery["digest"]]))
         self.h.store.cleanup(time.time() + 86400)
         self.assertEqual(len(list(self.h.store.images.iterdir())), 1)
         self.h.store.finish_delivery("inflight", "sent")
+        self.h.store.finish_send_run("inflight", "sent")
         self.h.store.cleanup(time.time() + 86400)
         self.assertEqual(len(list(self.h.store.images.iterdir())), 0)
 
@@ -905,18 +992,22 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_restart_distinguishes_prepared_images_from_inflight_sends(self) -> None:
         self.h.meme.send_jobs.append(MemeSendJobConfig(group_id="200"))
-        await self.collect([page([1])], limit=1)
+        await self.collect([MemePage((post(1, 10),), None)], limit=10)
         sending, preparing = self.h.meme.send_jobs
+        claimed = {}
         for key, job in (("inflight", sending), ("preflight", preparing)):
             self.h.store.start_run(key, "send", job.target_key, self.due.timestamp())
-            self.h.store.claim(job.target_key, key, self.h.meme.source_names, 0)
-        self.assertTrue(self.h.store.begin_delivery("inflight"))
-        self.assertFalse(self.h.store.begin_delivery("inflight"))
+            claimed[key] = self.h.store.claim(job.target_key, key, self.h.meme.source_names, 0)
+        digests = [item["digest"] for item in claimed["inflight"][:9]]
+        self.assertTrue(self.h.store.begin_delivery("inflight", digests))
+        self.assertFalse(self.h.store.begin_delivery("inflight", digests))
         fresh = MemeStore(self.h.store.root)
         fresh.initialize()
-        self.assertEqual([tuple(row) for row in self.rows("SELECT state,attempts FROM deliveries ORDER BY target")],
-                         [("uncertain", 1), ("pending", 0)])
-        self.assertEqual([row[0] for row in self.rows("SELECT target FROM sent_history")], [sending.target_key])
+        self.assertEqual(
+            [tuple(row) for row in self.rows("SELECT state,attempts FROM deliveries ORDER BY target,media_index")],
+            [("uncertain", 1)] * 9 + [("pending", 0)] * 11,
+        )
+        self.assertEqual([row[0] for row in self.rows("SELECT target FROM sent_history")], [sending.target_key] * 9)
         self.assertEqual([row[0] for row in self.rows("SELECT state FROM runs WHERE kind='send' ORDER BY key")],
                          ["uncertain", "interrupted"])
         self.assertEqual(fresh.known_posts("f1trollofficial"), {"1"})
