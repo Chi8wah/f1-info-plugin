@@ -21,7 +21,7 @@
   },
   "sdk": {
     "min_version": "2.7.0",
-    "max_version": "2.23.99"
+    "max_version": "2.24.99"
   },
   "dependencies": [],
   "capabilities": [
