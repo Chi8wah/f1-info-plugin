@@ -102,7 +102,14 @@ class MemeConfig(PluginConfigBase):
     enabled: bool = Field(default=False, description="定时采集和发送 F1 Meme", json_schema_extra={"label": "启用 F1 Meme", "hint": "仅使用第三方 FxEmbed，可能间歇返回 404、限流或超时；可重试请求最多尝试 3 次（含首次），仍可能采集失败"})
     accounts: list[str] = Field(default_factory=lambda: ["@f1trollofficial"], description="X 图片来源账号", json_schema_extra={"label": "采集账号", "hint": "支持多个用户名，可带 @；无需 Cookie 或 API Key"})
     fetch_times: list[str] = Field(default_factory=lambda: ["08:00"], description="每天采集时间 A（北京时间）", json_schema_extra={"label": "采集时间 A", "hint": "每项 HH:MM；建议每天 1～2 次，避免短间隔重复采集增加上游和本地负荷；启动不补抓错过的时间点"})
-    fetch_image_limit: int = Field(default=30, ge=1, le=1000, description="X：每账号每轮新增图片的目标与上限", json_schema_extra={"label": "每轮图片数量 X", "hint": "成功下载、校验并去重后计数；X 不是保底数量，遇历史帖子、源耗尽或请求失败时可少于 X"})
+    # 旧的 fetch_image_limit 按图片数计，加载旧配置时使用新的默认帖子数。
+    fetch_post_limit: int = Field(
+        default=5, ge=1, le=1000, description="每账号每轮最多采集的有图帖子数",
+        json_schema_extra={
+            "label": "每账号每轮有图帖子上限",
+            "hint": "每帖至少有一张图片成功校验、去重并入库才计数。达到上限时继续采完当前帖，仍受耗时、图片体积和存储限制。",
+        },
+    )
     max_age_days: int = Field(
         default=7, ge=1, le=90, description="图片、帖子和任务明细的保留天数",
         json_schema_extra={"label": "图片有效期（天）", "hint": "图片按原帖发布时间计算，任务明细按结束时间计算。已尝试发送的图片哈希长期用于同群去重"},
