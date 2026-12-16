@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, HTTPSHandler
@@ -25,6 +25,13 @@ USER_AGENT = "MaiBotF1InfoPlugin/1.5 (FxEmbed meme collector)"
 
 class MemeClientError(RuntimeError):
     pass
+
+
+class MemeTimelineRetryExhausted(MemeClientError):
+    pass
+
+
+MemeTimeline = Literal["media", "statuses"]
 
 
 @dataclass(frozen=True)
@@ -87,6 +94,7 @@ class FxEmbedClient:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Meme 本轮采集总耗时已到")
+            retry_after = ""
             try:
                 headers = {"User-Agent": USER_AGENT, "Accept": "image/*" if image else "application/json"}
                 if not image:
@@ -126,7 +134,12 @@ class FxEmbedClient:
                 wait = 0.5 * (attempt + 1)
                 error = exc
             if attempt == 2 or time.monotonic() + wait >= deadline:
-                raise MemeClientError(f"上游请求失败（已尝试 {attempt + 1} 次）：{type(error).__name__}: {error}") from error
+                message = f"上游请求失败（已尝试 {attempt + 1} 次）：{type(error).__name__}: {error}"
+                if attempt == 2 and not image and (not retry_after or time.monotonic() + wait < deadline):
+                    if retry_after:
+                        time.sleep(wait)
+                    raise MemeTimelineRetryExhausted(message) from error
+                raise MemeClientError(message) from error
             time.sleep(wait)
         raise AssertionError("不可达的请求分支")
 
@@ -163,11 +176,15 @@ class FxEmbedClient:
                 pass
         return 0.5 * (attempt + 1)
 
-    async def page(self, source: str, cursor: str | None, deadline: float) -> MemePage:
+    async def page(
+        self, source: str, cursor: str | None, deadline: float, *, timeline: MemeTimeline = "media"
+    ) -> MemePage:
         params = {"count": str(PAGE_SIZE)}
         if cursor:
             params["cursor"] = cursor
-        raw, mime = await self._read(f"https://api.fxtwitter.com/2/profile/{source}/media?{urlencode(params)}", 4 * 1024 * 1024, deadline)
+        raw, mime = await self._read(
+            f"https://api.fxtwitter.com/2/profile/{source}/{timeline}?{urlencode(params)}", 4 * 1024 * 1024, deadline
+        )
         if mime not in {"application/json", "text/json"}:
             raise MemeClientError("FxEmbed 返回的不是 JSON")
         try:

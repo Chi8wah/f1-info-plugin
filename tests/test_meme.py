@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 from urllib.error import HTTPError
 
 import asyncio
@@ -29,7 +29,9 @@ from f1_info_plugin.config import F1InfoPluginConfig
 from f1_info_plugin.constants import BEIJING_TZ
 from f1_info_plugin.core import F1InfoPlugin
 from f1_info_plugin.meme import MemeMixin
-from f1_info_plugin.meme_client import FxEmbedClient, MemeClientError, MemePage, MemePhoto, MemePost, validate_image_url
+from f1_info_plugin.meme_client import (
+    FxEmbedClient, MemeClientError, MemePage, MemePhoto, MemePost, MemeTimelineRetryExhausted, validate_image_url,
+)
 from f1_info_plugin.meme_config import MemeConfig, MemeSendJobConfig
 from f1_info_plugin.meme_images import image_send_limits
 from f1_info_plugin.meme_store import MemeStorageFull, MemeStore
@@ -52,7 +54,7 @@ def page(numbers: list[int], cursor: str | None = None) -> MemePage:
 
 
 class FakeClient:
-    def __init__(self, pages: list[MemePage]) -> None:
+    def __init__(self, pages: list[MemePage | Exception]) -> None:
         self.page = AsyncMock(side_effect=pages)
         self.image = AsyncMock(side_effect=self._image)
 
@@ -275,6 +277,33 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.image.await_count, 30)
         self.assertEqual(len(self.rows("SELECT * FROM assets")), 30)
         self.assertEqual(self.rows("SELECT reason,added FROM sources")[0][:], ("limit", 30))
+
+    async def test_media_retry_exhaustion_switches_to_statuses_with_its_own_cursor(self) -> None:
+        client = FakeClient([
+            page([1], "media-next"),
+            MemeTimelineRetryExhausted("上游 HTTP 404"),
+            page([1], "statuses-next"),
+            MemePage((replace(post(2), photos=()), post(3)), None),
+        ])
+        self.h._meme_client = client
+        await self.h._meme_fetch("f1trollofficial", self.due, self.h.meme)
+
+        self.assertEqual(client.page.await_args_list, [
+            call("f1trollofficial", None, ANY, timeline="media"),
+            call("f1trollofficial", "media-next", ANY, timeline="media"),
+            call("f1trollofficial", None, ANY, timeline="statuses"),
+            call("f1trollofficial", "statuses-next", ANY, timeline="statuses"),
+        ])
+        self.assertEqual(client.image.await_count, 2)
+        self.assertEqual(self.rows("SELECT reason,added FROM sources")[0][:], ("end", 2))
+
+    async def test_exhausted_statuses_stops_without_switching_back(self) -> None:
+        client = FakeClient([MemeTimelineRetryExhausted("media failed"), MemeTimelineRetryExhausted("statuses failed")])
+        self.h._meme_client = client
+        await self.h._meme_fetch("f1trollofficial", self.due, self.h.meme)
+
+        self.assertEqual(client.page.await_count, 2)
+        self.assertEqual(self.rows("SELECT reason FROM sources")[0][0], "error")
 
     async def test_multiphoto_post_stops_exactly_at_remaining_limit(self) -> None:
         client = await self.collect([MemePage((post(1, 4),), "next")], limit=2)
@@ -691,7 +720,7 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.h.meme.fetch_image_limit = 1
         client = FakeClient([])
         entered, release = asyncio.Event(), asyncio.Event()
-        async def slow_page(*args):
+        async def slow_page(*args, **kwargs):
             entered.set()
             await release.wait()
             return page([1])
@@ -1043,12 +1072,27 @@ class MemeClientTest(unittest.IsolatedAsyncioTestCase):
         client = FxEmbedClient()
         errors = [self.http_error(404, {"code": 404, "message": "User not found"}) for _ in range(3)]
         with patch.object(client._opener, "open", side_effect=errors) as request, patch("f1_info_plugin.meme_client.time.sleep") as sleep:
-            with self.assertRaises(MemeClientError) as caught:
+            with self.assertRaises(MemeTimelineRetryExhausted) as caught:
                 await client.page("f1trollofficial", None, time.monotonic() + 10)
         self.assertEqual(request.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
         self.assertIn("HTTP 404：User not found", str(caught.exception))
         self.assertIn("已尝试 3 次", str(caught.exception))
+
+    async def test_statuses_uses_its_cursor_and_existing_photo_parser(self) -> None:
+        payload = {"code": 200, "results": [
+            {"id": "1", "author": {"screen_name": "f1trollofficial"}, "created_timestamp": time.time(),
+             "media": {"photos": [{"type": "photo", "url": "https://pbs.twimg.com/media/image.jpg"}]}},
+            {"id": "2", "author": {"screen_name": "f1trollofficial"}, "created_timestamp": time.time(),
+             "replying_to": {"status": "1"},
+             "media": {"photos": [{"type": "photo", "url": "https://pbs.twimg.com/media/reply.jpg"}]}},
+        ], "cursor": {"bottom": "next"}}
+        client = FxEmbedClient()
+        with patch.object(client, "_read", return_value=(json.dumps(payload).encode(), "application/json")) as read:
+            result = await client.page("f1trollofficial", "prev+page", time.monotonic() + 10, timeline="statuses")
+        self.assertIn("/statuses?count=15&cursor=prev%2Bpage", read.await_args.args[0])
+        self.assertEqual([len(post.photos) for post in result.posts], [1, 0])
+        self.assertEqual(result.cursor, "next")
 
     async def test_image_404_is_not_retried(self) -> None:
         client = FxEmbedClient()

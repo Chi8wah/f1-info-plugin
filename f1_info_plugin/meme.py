@@ -11,7 +11,7 @@ import hashlib
 import time
 
 from .constants import BEIJING_TZ, MAISAKA_SELF_HISTORY_OPTIONS
-from .meme_client import FETCH_BUDGET_SECONDS, FxEmbedClient, MemeClientError
+from .meme_client import FETCH_BUDGET_SECONDS, FxEmbedClient, MemeClientError, MemeTimeline, MemeTimelineRetryExhausted
 from .meme_config import MemeConfig, MemeSendJobConfig
 from .meme_images import MAX_BATCH_IMAGES, encode_meme_image, image_send_limits
 from .meme_scheduler import MemeSchedulerMixin
@@ -160,13 +160,24 @@ class MemeMixin(MemeSchedulerMixin):
                 retries = await self._meme_db("pending_items", source, cutoff)
                 added += await self._meme_collect_items(retries, config.fetch_image_limit, key, config, deadline, attempted)
                 cursor: str | None = None
+                timeline: MemeTimeline = "media"
                 cursors: set[str] = set()
                 page_ids: set[str] = set()
                 client = self._meme_client
                 if client is None:
                     raise RuntimeError("Meme 客户端尚未初始化")
                 while added < config.fetch_image_limit and not self._meme_stop.is_set():
-                    page = await client.page(source, cursor, deadline)
+                    try:
+                        page = await client.page(source, cursor, deadline, timeline=timeline)
+                    except MemeTimelineRetryExhausted as exc:
+                        if timeline == "statuses":
+                            raise
+                        self.ctx.logger.warning("F1 Meme 媒体时间线重试耗尽，改查普通时间线：@%s %s", source, exc)
+                        # 两种时间线各自分页。本轮的历史快照和已尝试图片继续参与去重。
+                        timeline, cursor = "statuses", None
+                        cursors.clear()
+                        page_ids.clear()
+                        continue
                     pages += 1
                     ids = {post.post_id for post in page.posts}
                     if not ids:
