@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
@@ -21,14 +22,26 @@ PAGE_SIZE = 15
 FETCH_BUDGET_SECONDS = 180.0
 REQUEST_TIMEOUT_SECONDS = 20.0
 USER_AGENT = "MaiBotF1InfoPlugin/1.5 (FxEmbed meme collector)"
+# 为北京时间换算和跨日排程预留日期范围。
+_LATEST_RETRY_AT = (datetime.max.replace(tzinfo=timezone.utc) - timedelta(days=4)).timestamp()
 
 
 class MemeClientError(RuntimeError):
     pass
 
 
-class MemeTimelineRetryExhausted(MemeClientError):
-    pass
+class MemeTimelineUnavailable(MemeClientError):
+    """暂时不可用，可在同一次尝试中改查另一条时间线。"""
+
+
+class MemeRetryAfter(MemeClientError):
+    def __init__(self, message: str, retry_at: float) -> None:
+        super().__init__(message)
+        self.retry_at = retry_at
+
+
+class MemeRequestRejected(MemeClientError):
+    """不可重试的 HTTP 响应。"""
 
 
 MemeTimeline = Literal["media", "statuses"]
@@ -85,16 +98,16 @@ class FxEmbedClient:
         # 工作线程只读网络，不修改队列；取消或截止后不会在后台继续入库。
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("Meme 本轮采集总耗时已到")
+            raise TimeoutError("Meme 本次采集总耗时已到")
         async with asyncio.timeout(remaining):
             return await asyncio.to_thread(self._read_sync, url, limit, deadline, image)
 
     def _read_sync(self, url: str, limit: int, deadline: float, image: bool) -> tuple[bytes, str]:
-        for attempt in range(3):
+        attempts = 3 if image else 1
+        for attempt in range(attempts):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Meme 本轮采集总耗时已到")
-            retry_after = ""
+                raise TimeoutError("Meme 本次采集总耗时已到")
             try:
                 headers = {"User-Agent": USER_AGENT, "Accept": "image/*" if image else "application/json"}
                 if not image:
@@ -110,7 +123,7 @@ class FxEmbedClient:
                     received = 0
                     while True:
                         if time.monotonic() >= deadline:
-                            raise TimeoutError("Meme 本轮采集总耗时已到")
+                            raise TimeoutError("Meme 本次采集总耗时已到")
                         chunk = response.read(min(65536, limit + 1 - received))
                         if not chunk:
                             break
@@ -123,22 +136,23 @@ class FxEmbedClient:
                     return b"".join(chunks), content_type
             except HTTPError as exc:
                 message = self._http_error_message(exc)
-                # FxEmbed 时间线实测会间歇返回 404；仍受三次尝试和整轮截止时间限制。
-                # 图片 404 表示原文件不可用，不采用这个时间线重试规则。
+                # 时间线 404 可能是临时故障，图片 404 表示原文件不可用。
                 if exc.code not in {429, 500, 502, 503, 504} and not (exc.code == 404 and not image):
-                    raise MemeClientError(message) from exc
-                retry_after = exc.headers.get("Retry-After", "")
-                wait = self._retry_delay(retry_after, attempt)
+                    raise MemeRequestRejected(message) from exc
+                retry_at = self._retry_at(exc.headers.get("Retry-After", ""))
+                if not image:
+                    if retry_at > time.time():
+                        raise MemeRetryAfter(message, retry_at) from exc
+                    raise MemeTimelineUnavailable(message) from exc
+                wait = max(0.5, retry_at - time.time()) if retry_at else 0.5 * (attempt + 1)
                 error: Exception = MemeClientError(message)
             except (URLError, OSError, TimeoutError) as exc:
+                if not image:
+                    raise MemeTimelineUnavailable(f"{type(exc).__name__}: {exc}") from exc
                 wait = 0.5 * (attempt + 1)
                 error = exc
-            if attempt == 2 or time.monotonic() + wait >= deadline:
+            if attempt + 1 == attempts or time.monotonic() + wait >= deadline:
                 message = f"上游请求失败（已尝试 {attempt + 1} 次）：{type(error).__name__}: {error}"
-                if attempt == 2 and not image and (not retry_after or time.monotonic() + wait < deadline):
-                    if retry_after:
-                        time.sleep(wait)
-                    raise MemeTimelineRetryExhausted(message) from error
                 raise MemeClientError(message) from error
             time.sleep(wait)
         raise AssertionError("不可达的请求分支")
@@ -164,17 +178,18 @@ class FxEmbedClient:
         return f"上游 HTTP {error.code}" + (f"：{detail}" if detail else "")
 
     @staticmethod
-    def _retry_delay(value: str, attempt: int) -> float:
+    def _retry_at(value: str) -> float:
+        if not value:
+            return 0
         try:
-            seconds = float(value)
-            if math.isfinite(seconds):
-                return max(0.5, seconds)
+            stamp = time.time() + float(value)
         except ValueError:
             try:
-                return max(0.5, parsedate_to_datetime(value).timestamp() - time.time())
-            except (ValueError, TypeError, OverflowError):
-                pass
-        return 0.5 * (attempt + 1)
+                stamp = parsedate_to_datetime(value).timestamp()
+            except (ValueError, TypeError, OverflowError, OSError):
+                return 0
+        # 超出可表示日期的非法响应不能永久锁死账号或破坏状态查询。
+        return stamp if 0 < stamp < _LATEST_RETRY_AT else 0
 
     async def page(
         self, source: str, cursor: str | None, deadline: float, *, timeline: MemeTimeline = "media"

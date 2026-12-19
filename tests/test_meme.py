@@ -30,10 +30,12 @@ from f1_info_plugin.constants import BEIJING_TZ
 from f1_info_plugin.core import F1InfoPlugin
 from f1_info_plugin.meme import MemeMixin
 from f1_info_plugin.meme_client import (
-    FxEmbedClient, MemeClientError, MemePage, MemePhoto, MemePost, MemeTimelineRetryExhausted, validate_image_url,
+    FxEmbedClient, MemeClientError, MemePage, MemePhoto, MemePost, MemeRequestRejected, MemeRetryAfter,
+    MemeTimelineUnavailable, validate_image_url,
 )
 from f1_info_plugin.meme_config import MemeConfig, MemeSendJobConfig
 from f1_info_plugin.meme_images import image_send_limits
+from f1_info_plugin.meme_scheduler import fetch_plan, next_fetch_slot
 from f1_info_plugin.meme_store import MemeStorageFull, MemeStore
 from f1_info_plugin.scheduler import SchedulerMixin
 
@@ -86,6 +88,49 @@ class Harness(MemeMixin, SchedulerMixin):
     def store(self) -> MemeStore:
         assert self._meme_store is not None
         return self._meme_store
+
+
+class MemeScheduleTest(unittest.TestCase):
+    def test_leads_are_bounded_by_previous_target_including_yesterday(self) -> None:
+        for gap, leads in (
+            (1, (1,)), (15, (15,)), (29, (29,)), (30, (30,)), (45, (30,)),
+            (60, (60, 30)), (75, (60, 30)), (90, (90, 60, 30)), (119, (90, 60, 30)),
+            (120, (120, 90, 60, 30)), (1440, (120, 90, 60, 30)),
+        ):
+            with self.subTest(gap=gap):
+                previous = 1440 - gap
+                times = ["00:00", f"{previous // 60:02d}:{previous % 60:02d}"]
+                self.assertEqual(fetch_plan(times)[0], leads)
+
+    def test_irregular_schedule_contains_no_extra_attempt_at_deadline(self) -> None:
+        plan = fetch_plan(["20:00", "14:00", "10:30", "09:30", "08:00"])
+        now = datetime(2026, 11, 3, 0, 0, tzinfo=BEIJING_TZ)
+        slots = []
+        for _ in range(18):
+            now, target = next_fetch_slot(plan, now)
+            self.assertLess(now, target)
+            slots.append(now.strftime("%d %H:%M"))
+        self.assertEqual(slots, ["03 " + value for value in (
+            "06:00", "06:30", "07:00", "07:30", "08:00", "08:30", "09:00", "09:30", "10:00",
+            "12:00", "12:30", "13:00", "13:30", "18:00", "18:30", "19:00", "19:30",
+        )] + ["04 06:00"])
+
+    def test_cross_midnight_and_year_boundary(self) -> None:
+        now = datetime(2026, 12, 31, 23, 20, tzinfo=BEIJING_TZ)
+        plan = fetch_plan(["00:30", "12:00", "23:30"])
+        due, target = next_fetch_slot(plan, now)
+        midnight = datetime(2027, 1, 1, tzinfo=BEIJING_TZ)
+        self.assertEqual((due, target), (now.replace(minute=30), midnight.replace(minute=30)))
+        self.assertEqual(next_fetch_slot(plan, due), (midnight, target))
+        self.assertEqual(next_fetch_slot(fetch_plan(["00:00"]), due),
+                         (midnight.replace(hour=22), midnight + timedelta(days=1)))
+
+    def test_success_keeps_immediately_adjacent_next_round(self) -> None:
+        now = datetime(2026, 11, 3, 8, 15, tzinfo=BEIJING_TZ)
+        plan = fetch_plan(["08:00", "09:00", "09:15"])
+        nine = now.replace(hour=9, minute=0)
+        self.assertEqual(next_fetch_slot(plan, now), (now.replace(minute=30), nine))
+        self.assertEqual(next_fetch_slot(plan, now, closed_round=nine.timestamp()), (nine, nine.replace(minute=15)))
 
 
 class MemeConfigTest(unittest.TestCase):
@@ -227,6 +272,8 @@ class MemeConfigTest(unittest.TestCase):
         schema = generate_plugin_config_schema(F1InfoPluginConfig)
         meme_fields = schema["sections"]["meme"]["fields"]
         self.assertNotIn("fetch_image_limit", meme_fields)
+        self.assertEqual(meme_fields["fetch_times"]["label"], "采集截止时间 A")
+        self.assertIn("120、90、60、30", meme_fields["fetch_times"]["hint"])
         self.assertEqual(meme_fields["fetch_post_limit"]["default"], 5)
         self.assertEqual(meme_fields["fetch_post_limit"]["label"], "每账号每轮有图帖子上限")
         order = meme_fields["send_order"]
@@ -291,12 +338,12 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.rows("SELECT * FROM assets")), 30)
         self.assertEqual(self.rows("SELECT reason,added FROM sources")[0][:], ("limit", 30))
 
-    async def test_media_retry_exhaustion_switches_to_statuses_with_its_own_cursor(self) -> None:
+    async def test_temporary_media_error_switches_to_statuses_with_its_own_cursor(self) -> None:
         first_post = post(1)
         expanded_post = replace(first_post, photos=post(1, 2).photos)
         client = FakeClient([
             MemePage((first_post,), "media-next"),
-            MemeTimelineRetryExhausted("上游 HTTP 404"),
+            MemeTimelineUnavailable("上游 HTTP 404"),
             MemePage((expanded_post,), "statuses-next"),
             MemePage((replace(post(2), photos=()), post(3), post(4)), None),
         ])
@@ -314,8 +361,8 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
                          [photo.url for item in (expanded_post, post(3)) for photo in item.photos])
         self.assertEqual(self.rows("SELECT reason,added FROM sources")[0][:], ("limit", 3))
 
-    async def test_exhausted_statuses_stops_without_switching_back(self) -> None:
-        client = FakeClient([MemeTimelineRetryExhausted("media failed"), MemeTimelineRetryExhausted("statuses failed")])
+    async def test_failed_statuses_stops_without_switching_back(self) -> None:
+        client = FakeClient([MemeTimelineUnavailable("media failed"), MemeTimelineUnavailable("statuses failed")])
         self.h._meme_client = client
         await self.h._meme_fetch("f1trollofficial", self.due, self.h.meme)
 
@@ -553,12 +600,29 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
             db.execute("PRAGMA user_version=1")
         self.h.store.initialize()
         self.h.store.initialize()
-        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 4)
+        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 5)
         self.assertEqual(self.rows("SELECT author_handle FROM posts")[0][0], "f1trollofficial")
         self.assertEqual(len(list(self.h.store.images.iterdir())), 1)
         await self.h._meme_send(self.h.meme.send_jobs[0], self.due, self.h.meme)
         self.assertEqual(self.h.ctx.send.hybrid.await_args.args[0][0], {"type": "text", "content": "——by @f1trollofficial\n"})
         self.assertEqual(self.rows("SELECT state FROM deliveries")[0][0], "sent")
+
+    async def test_v4_migration_keeps_jobs_and_inventory(self) -> None:
+        await self.collect([page([1])], limit=1)
+        with closing(sqlite3.connect(self.h.store.database)) as db, db:
+            db.execute("DROP TABLE fetch_posts")
+            db.execute("DROP INDEX fetch_round")
+            db.execute("ALTER TABLE runs DROP COLUMN round_at")
+            db.execute("ALTER TABLE runs DROP COLUMN retry_at")
+            db.execute("PRAGMA user_version=4")
+        self.h.store.initialize()
+        self.h.store.initialize()
+        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 5)
+        self.assertEqual(tuple(self.rows("SELECT state,round_at,retry_at FROM runs")[0]), ("done", None, 0))
+        self.assertEqual(self.rows("SELECT state FROM deliveries")[0][0], "pending")
+        await self.collect([page([2])], limit=1, offset=1)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM deliveries")[0][0], 2)
+        self.assertEqual(self.rows("PRAGMA foreign_key_check"), [])
 
     async def test_same_image_uses_caption_and_author_from_currently_enabled_source(self) -> None:
         await self.collect([page([1])], limit=1)
@@ -789,7 +853,7 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.rows("SELECT * FROM assets")), 1)
 
     async def test_clock_dispatch_keeps_original_due_time_after_next_tick(self) -> None:
-        due = datetime(2026, 11, 3, 8, 0, tzinfo=BEIJING_TZ)
+        due = datetime(2026, 11, 3, 6, 0, tzinfo=BEIJING_TZ)
         self.h._meme_fetch = AsyncMock()
         self.h._meme_wait_until = AsyncMock(side_effect=[True, False])
         with patch("f1_info_plugin.meme_scheduler.datetime") as clock:
@@ -797,7 +861,154 @@ class MemeRuntimeTest(unittest.IsolatedAsyncioTestCase):
             await self.h._meme_clock("fetch", self.h.meme)
         workers = list(self.h._meme_workers)
         await asyncio.gather(*workers)
-        self.h._meme_fetch.assert_awaited_once_with("f1trollofficial", due, self.h.meme)
+        self.h._meme_fetch.assert_awaited_once_with("f1trollofficial", due, self.h.meme, due.replace(hour=8))
+
+    async def test_startup_mid_window_only_schedules_future_attempts(self) -> None:
+        now = datetime(2026, 11, 3, 8, 15, tzinfo=BEIJING_TZ)
+        self.h.meme.fetch_times = ["09:30"]
+        self.h._meme_wait_until = AsyncMock(return_value=False)
+        with patch("f1_info_plugin.meme_scheduler.datetime") as clock:
+            clock.now.return_value = now
+            await self.h._meme_clock("fetch", self.h.meme)
+        self.h._meme_wait_until.assert_awaited_once_with(now.replace(minute=30))
+        self.h._meme_client.page.assert_not_awaited()
+
+    async def test_midnight_restart_skips_remaining_attempt_after_success(self) -> None:
+        self.h.meme.fetch_times = ["00:30", "23:30"]
+        client = FakeClient([page([])])
+        self.h._meme_client = client
+        midnight = self.due.replace(hour=0, minute=0, second=0, microsecond=0)
+        for slot in (midnight - timedelta(minutes=30), midnight):
+            self.h._meme_wait_until = AsyncMock(side_effect=[True, False])
+            with patch("f1_info_plugin.meme_scheduler.datetime") as clock:
+                clock.now.side_effect = [slot - timedelta(seconds=1), slot, slot]
+                await self.h._meme_clock("fetch", self.h.meme)
+                await asyncio.gather(*list(self.h._meme_workers))
+            self.h.store.initialize()
+        client.page.assert_awaited_once()
+        self.assertEqual(self.rows("SELECT round_at FROM runs")[0][0], midnight.replace(minute=30).timestamp())
+
+    async def test_reconfiguration_during_slot_claim_does_not_block_next_attempt(self) -> None:
+        source = "f1trollofficial"
+        db = self.h._meme_db
+
+        async def cancel_after_claim(method, *args):
+            value = await db(method, *args)
+            if method == "start_fetch":
+                raise asyncio.CancelledError
+            return value
+
+        client = FakeClient([page([])])
+        self.h._meme_client = client
+        with patch.object(self.h, "_meme_db", side_effect=cancel_after_claim), self.assertRaises(asyncio.CancelledError):
+            await self.h._meme_fetch(source, self.due - timedelta(hours=2), self.h.meme, self.due)
+        await self.h._meme_fetch(source, self.due - timedelta(minutes=90), self.h.meme, self.due)
+        client.page.assert_awaited_once()
+        self.assertEqual([r[0] for r in self.rows("SELECT state FROM runs ORDER BY scheduled_at")], ["interrupted", "done"])
+
+    async def test_save_does_not_repeat_successful_empty_catch_up(self) -> None:
+        self.h.meme.fetch_times = ["10:00"]
+        client = FakeClient([page([])])
+        self.h._meme_client = client
+        now = self.due.replace(hour=10, minute=30)
+        for when in (now, now + timedelta(minutes=1)):
+            await self.save_meme_at(when)
+            await asyncio.gather(*list(self.h._meme_workers))
+        client.page.assert_awaited_once()
+
+    async def test_success_even_without_new_posts_stops_only_this_account_and_round(self) -> None:
+        source, other = "f1trollofficial", "second"
+        self.h.meme.accounts.append("@second")
+        target = self.due.replace(hour=8, minute=0, second=0, microsecond=0)
+        client = FakeClient([page([]), MemeClientError("JSON"), page([]), page([1])])
+        self.h._meme_client = client
+        for lead in (120, 90, 60, 30):
+            for name in (source, other):
+                due = target - timedelta(minutes=lead)
+                await self.h._meme_fetch(name, due, self.h.meme, target)
+            self.h._meme_store = MemeStore(self.h.store.root)
+            self.h.store.initialize()
+        self.assertEqual([a.args[0] for a in client.page.await_args_list], [source, other, other])
+        later = target + timedelta(days=1)
+        await self.h._meme_fetch(source, later - timedelta(hours=2), self.h.meme, later)
+        self.assertEqual(client.page.await_count, 4)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM deliveries")[0][0], 1)
+
+    async def test_scheduled_retries_share_quota_and_can_reach_failed_page(self) -> None:
+        source = "f1trollofficial"
+        self.h.meme.fetch_post_limit = 2
+        first_page = MemePage((post(1, 2),), "next")
+        client = FakeClient([first_page, MemeClientError("invalid JSON"), first_page, page([2, 3])])
+        self.h._meme_client = client
+        await self.h._meme_fetch(source, self.due - timedelta(hours=2), self.h.meme, self.due)
+        self.h.store.initialize()
+        await self.h._meme_fetch(source, self.due - timedelta(minutes=90), self.h.meme, self.due)
+        self.assertEqual([a.args[1] for a in client.page.await_args_list], [None, "next", None, "next"])
+        self.assertEqual(self.h.store.known_posts(source), {"1", "2"})
+        self.assertEqual(client.image.await_count, 3)
+        self.assertEqual([tuple(r) for r in self.rows("SELECT state,added FROM runs ORDER BY scheduled_at")],
+                         [("failed", 2), ("done", 1)])
+        self.h.store.cleanup(time.time() + 1)
+        self.assertEqual(self.rows("SELECT * FROM fetch_posts"), [])
+
+    async def test_last_multi_photo_post_resumes_after_timeout_without_adding_another_post(self) -> None:
+        self.h.meme.fetch_post_limit = 1
+        first = FakeClient([MemePage((post(1, 2), post(2)), None)])
+        first.image.side_effect = [(jpeg("first"), "jpg", "image/jpeg"), TimeoutError()]
+        self.h._meme_client = first
+        await self.h._meme_fetch("f1trollofficial", self.due - timedelta(hours=2), self.h.meme, self.due)
+        second = FakeClient([])
+        self.h._meme_client = second
+        await self.h._meme_fetch("f1trollofficial", self.due - timedelta(minutes=90), self.h.meme, self.due)
+        second.page.assert_not_awaited()
+        second.image.assert_awaited_once()
+        self.assertEqual(len(self.rows("SELECT * FROM deliveries")), 2)
+        self.assertEqual(self.h.store.known_posts("f1trollofficial"), {"1"})
+
+    async def test_retry_after_skips_other_timeline_and_early_slots_after_restart(self) -> None:
+        target = self.due.replace(hour=8, minute=0, second=0, microsecond=0)
+        release = target - timedelta(minutes=60)
+        client = FakeClient([MemeRetryAfter("HTTP 429", release.timestamp()), page([])])
+        self.h._meme_client = client
+        for lead in (120, 90):
+            await self.h._meme_fetch("f1trollofficial", target - timedelta(minutes=lead), self.h.meme, target)
+            self.h.store.initialize()
+        client.page.assert_awaited_once()
+        with patch("f1_info_plugin.meme.datetime", wraps=datetime) as clock:
+            clock.now.return_value = target - timedelta(minutes=110)
+            status = await self.h._meme_status_text("stream-100")
+            self.assertIn(f"下次尝试：{release:%m-%d %H:%M}", status)
+            self.assertIn("第 1/4 次尝试失败", status)
+        await self.h._meme_fetch("f1trollofficial", release, self.h.meme, target)
+        self.assertEqual(client.page.await_count, 2)
+        with patch("f1_info_plugin.meme.datetime", wraps=datetime) as clock:
+            clock.now.return_value = release + timedelta(minutes=2)
+            status = await self.h._meme_status_text("stream-100")
+            self.assertIn("最近成功：", status)
+            self.assertIn(f"下次尝试：{target + timedelta(days=1, hours=-2):%m-%d %H:%M}", status)
+
+    async def test_failed_round_has_four_attempts_no_fifth_on_save(self) -> None:
+        target = self.due.replace(hour=8, minute=0, second=0, microsecond=0)
+        client = FakeClient([MemeTimelineUnavailable("HTTP 404")] * 8)
+        self.h._meme_client = client
+        for lead in (120, 90, 60, 30):
+            due = target - timedelta(minutes=lead)
+            await self.h._meme_fetch("f1trollofficial", due, self.h.meme, target)
+            await self.h._meme_fetch("f1trollofficial", due, self.h.meme, target)
+        await self.save_meme_at(target + timedelta(minutes=1))
+        await asyncio.gather(*list(self.h._meme_workers))
+        self.assertEqual([a.kwargs["timeline"] for a in client.page.await_args_list], ["media", "statuses"] * 4)
+        self.assertEqual(len(self.rows("SELECT * FROM runs")), 4)
+
+    async def test_permanent_errors_stop_round(self) -> None:
+        for index, error in enumerate((MemeStorageFull("full"), MemeRequestRejected("HTTP 403"))):
+            target = self.due + timedelta(days=index)
+            client = FakeClient([error])
+            self.h._meme_client = client
+            for lead in (120, 90):
+                await self.h._meme_fetch("f1trollofficial", target - timedelta(minutes=lead), self.h.meme, target)
+            client.page.assert_awaited_once()
+        self.assertEqual([r[0] for r in self.rows("SELECT state FROM runs")], ["stopped"] * 2)
 
     async def test_send_clock_only_dispatches_matching_groups(self) -> None:
         due = datetime(2026, 11, 3, 12, 0, tzinfo=BEIJING_TZ)
@@ -1086,32 +1297,37 @@ class MemeClientTest(unittest.IsolatedAsyncioTestCase):
         raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         return HTTPError("https://api.fxtwitter.com/2/profile/f1trollofficial/media?count=15", code, "upstream error", headers, io.BytesIO(raw))
 
-    async def test_timeline_404_retries_then_recovers(self) -> None:
+    async def test_timeline_404_does_not_retry_in_place(self) -> None:
         client = FxEmbedClient()
         error = self.http_error(404, {"code": 404, "results": []})
         error_body = error.fp
-        response = io.BytesIO(b'{"code":200,"results":[]}')
-        response.headers = Message()
-        response.headers["Content-Type"] = "application/json"
-        with patch.object(client._opener, "open", side_effect=[error, response]) as request, patch("f1_info_plugin.meme_client.time.sleep") as sleep:
-            result = await client.page("f1trollofficial", None, time.monotonic() + 10)
-        self.assertEqual(result.posts, ())
-        self.assertEqual(request.call_count, 2)
-        self.assertEqual(sleep.call_count, 1)
+        with patch.object(client._opener, "open", side_effect=error) as request, patch("f1_info_plugin.meme_client.time.sleep") as sleep:
+            with self.assertRaisesRegex(MemeTimelineUnavailable, "HTTP 404：时间线返回空结果"):
+                await client.page("f1trollofficial", None, time.monotonic() + 10)
+        request.assert_called_once()
+        sleep.assert_not_called()
         headers = {key.lower(): value for key, value in request.call_args.args[0].header_items()}
         self.assertEqual(headers["cache-control"], "no-cache")
         self.assertTrue(error_body.closed)
 
-    async def test_persistent_timeline_404_is_bounded_and_keeps_error_detail(self) -> None:
+    async def test_timeline_network_errors_do_not_sleep(self) -> None:
         client = FxEmbedClient()
-        errors = [self.http_error(404, {"code": 404, "message": "User not found"}) for _ in range(3)]
-        with patch.object(client._opener, "open", side_effect=errors) as request, patch("f1_info_plugin.meme_client.time.sleep") as sleep:
-            with self.assertRaises(MemeTimelineRetryExhausted) as caught:
-                await client.page("f1trollofficial", None, time.monotonic() + 10)
+        for error in (self.http_error(500, {}), self.http_error(429, {}), TimeoutError(), OSError()):
+            with self.subTest(error=error), patch.object(client._opener, "open", side_effect=error) as request:
+                with self.assertRaises(MemeTimelineUnavailable):
+                    await client.page("f1trollofficial", None, time.monotonic() + 10)
+                request.assert_called_once()
+
+    async def test_image_network_errors_keep_three_attempts(self) -> None:
+        client = FxEmbedClient()
+        response = io.BytesIO(jpeg("ok"))
+        response.headers = Message()
+        response.headers["Content-Type"] = "image/jpeg"
+        with patch.object(client._opener, "open", side_effect=[OSError(), self.http_error(500, {}), response]) as request, patch("f1_info_plugin.meme_client.time.sleep") as sleep:
+            raw, _, _ = await client.image("https://pbs.twimg.com/media/test.jpg", 100, time.monotonic() + 10)
+        self.assertEqual(raw, jpeg("ok"))
         self.assertEqual(request.call_count, 3)
-        self.assertEqual(sleep.call_count, 2)
-        self.assertIn("HTTP 404：User not found", str(caught.exception))
-        self.assertIn("已尝试 3 次", str(caught.exception))
+        self.assertEqual(sleep.call_args_list, [call(0.5), call(1.0)])
 
     async def test_statuses_uses_its_cursor_and_existing_photo_parser(self) -> None:
         payload = {"code": 200, "results": [
@@ -1141,7 +1357,7 @@ class MemeClientTest(unittest.IsolatedAsyncioTestCase):
         client = FxEmbedClient()
         for code in (400, 403):
             with self.subTest(code=code), patch.object(client._opener, "open", side_effect=self.http_error(code, {"message": "bad\n" + "x" * 500})) as request:
-                with self.assertRaises(MemeClientError) as caught:
+                with self.assertRaises(MemeRequestRejected) as caught:
                     await client.page("f1trollofficial", None, time.monotonic() + 10)
                 self.assertEqual(request.call_count, 1)
                 self.assertIn(f"HTTP {code}：bad ", str(caught.exception))
@@ -1151,16 +1367,24 @@ class MemeClientTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(MemeClientError, "^上游 HTTP 400$"):
                 await client.page("f1trollofficial", None, time.monotonic() + 10)
 
-    async def test_timeline_retry_after_respects_collection_deadline(self) -> None:
+    async def test_timeline_retry_after_reports_absolute_time(self) -> None:
         client = FxEmbedClient()
+        before = time.time()
         error = self.http_error(404, {"code": 404, "results": []}, retry_after="120")
         with patch.object(client._opener, "open", side_effect=error) as request, patch("f1_info_plugin.meme_client.time.sleep") as sleep:
-            with self.assertRaises(MemeClientError) as caught:
+            with self.assertRaises(MemeRetryAfter) as caught:
                 await client.page("f1trollofficial", None, time.monotonic() + 5)
         self.assertEqual(request.call_count, 1)
         self.assertIn("时间线返回空结果", str(caught.exception))
-        self.assertIn("已尝试 1 次", str(caught.exception))
+        self.assertGreaterEqual(caught.exception.retry_at, before + 120)
+        self.assertLessEqual(caught.exception.retry_at, time.time() + 120)
         sleep.assert_not_called()
+
+    def test_retry_after_handles_http_dates_and_rejects_invalid_timestamps(self) -> None:
+        expected = datetime(2027, 1, 1, 8, tzinfo=BEIJING_TZ)
+        self.assertEqual(FxEmbedClient._retry_at("Fri, 01 Jan 2027 00:00:00 GMT"), expected.timestamp())
+        for invalid in ("not a date", "nan", "inf", "1e250"):
+            self.assertEqual(FxEmbedClient._retry_at(invalid), 0)
 
     async def test_response_validation_filters_replies_reposts_quotes_and_gifs(self) -> None:
         def raw_post(number: str, **kwargs):
