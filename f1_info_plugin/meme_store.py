@@ -52,7 +52,7 @@ class MemeStore:
         self.tmp.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4}:
+            if version not in {0, 1, 2, 3, 4, 5}:
                 raise RuntimeError(f"不支持的 Meme 数据库版本：{version}")
             db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -98,12 +98,23 @@ class MemeStore:
                     digest TEXT, added INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS runs_owner ON runs(kind,owner,scheduled_at DESC);
+                CREATE TABLE IF NOT EXISTS fetch_posts (
+                    run_key TEXT NOT NULL REFERENCES runs(key) ON DELETE CASCADE,
+                    post_id TEXT NOT NULL, discovered INTEGER NOT NULL DEFAULT 0,
+                    accepted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_key,post_id)
+                ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS send_continuations (
                     target TEXT PRIMARY KEY, source TEXT NOT NULL, post_id TEXT NOT NULL,
                     FOREIGN KEY (source, post_id) REFERENCES posts(source, post_id) ON DELETE CASCADE
                 );
             """)
             db.execute("BEGIN IMMEDIATE")
+            run_columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
+            if "round_at" not in run_columns:
+                db.execute("ALTER TABLE runs ADD COLUMN round_at REAL")
+            if "retry_at" not in run_columns:
+                db.execute("ALTER TABLE runs ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+            db.execute("CREATE INDEX IF NOT EXISTS fetch_round ON runs(owner,round_at) WHERE kind='fetch'")
             if "author_handle" not in {row["name"] for row in db.execute("PRAGMA table_info(posts)")}:
                 # 旧版只采集来源账号本人的图片，因此可用已保存的来源补齐历史署名。
                 db.execute("ALTER TABLE posts ADD COLUMN author_handle TEXT NOT NULL DEFAULT ''")
@@ -142,7 +153,7 @@ class MemeStore:
                 WHERE state IN ('pending','failed') AND attempts>0 AND NOT EXISTS(
                     SELECT 1 FROM sent_history h WHERE h.target=deliveries.target AND h.digest=digest_bytes(deliveries.digest)
                 )""")
-            db.execute("PRAGMA user_version=4")
+            db.execute("PRAGMA user_version=5")
             for row in db.execute("SELECT digest,path FROM assets WHERE state='available'").fetchall():
                 if not self._asset_path(row["path"]).is_file():
                     db.execute("UPDATE assets SET state='missing',path='' WHERE digest=?", (row["digest"],))
@@ -179,9 +190,11 @@ class MemeStore:
                 [*targets, *sources, cutoff])}
             return any(target not in nonempty for target in targets)
 
-    def record_post(self, source: str, post: MemePost) -> None:
+    def record_post(self, source: str, post: MemePost, run_key: str | None = None) -> None:
         with self._db() as db:
-            db.execute("INSERT OR IGNORE INTO posts(source,post_id,author_id,author_handle,published_at,post_url,text) VALUES (?,?,?,?,?,?,?)", (source, post.post_id, post.author_id, post.author_handle, post.published_at, post.url, post.text))
+            inserted = db.execute("INSERT OR IGNORE INTO posts(source,post_id,author_id,author_handle,published_at,post_url,text) VALUES (?,?,?,?,?,?,?)", (source, post.post_id, post.author_id, post.author_handle, post.published_at, post.url, post.text))
+            if inserted.rowcount and run_key is not None:
+                db.execute("INSERT INTO fetch_posts(run_key,post_id,discovered) VALUES (?,?,1)", (run_key, post.post_id))
             for photo in post.photos:
                 db.execute("INSERT OR IGNORE INTO items(source,post_id,media_id,media_index,url) VALUES (?,?,?,?,?)", (source, post.post_id, photo.media_id, photo.index, photo.url))
 
@@ -207,6 +220,30 @@ class MemeStore:
         with self._db() as db:
             return db.execute("INSERT OR IGNORE INTO runs(key,kind,owner,scheduled_at,started_at) VALUES (?,?,?,?,?)", (key, kind, owner, scheduled_at, time.time())).rowcount == 1
 
+    def start_fetch(self, key: str, source: str, scheduled_at: float, round_at: float) -> tuple[set[str], set[str]] | None:
+        """原子领取一次机会，恢复同轮已发现、已计入额度的帖子。"""
+        with self._db() as db:
+            # 保存配置的空队列补采只用于错过全部定时机会的情况，避免额外的第五次请求。
+            if scheduled_at > round_at and db.execute("""SELECT 1 FROM runs WHERE kind='fetch' AND owner=?
+                    AND round_at>=? AND scheduled_at<round_at LIMIT 1""", (source, round_at)).fetchone():
+                return None
+            if db.execute("""SELECT 1 FROM runs WHERE kind='fetch' AND owner=? AND
+                    (retry_at>? OR (round_at=? AND state IN ('done','stopped','running'))) LIMIT 1""",
+                    (source, scheduled_at, round_at)).fetchone():
+                return None
+            if not db.execute("""INSERT OR IGNORE INTO runs(key,kind,owner,scheduled_at,started_at,round_at)
+                    VALUES (?,'fetch',?,?,?,?)""", (key, source, scheduled_at, time.time(), round_at)).rowcount:
+                return None
+            posts = db.execute("""SELECT post_id,discovered,accepted FROM fetch_posts f JOIN runs r ON r.key=f.run_key
+                WHERE r.kind='fetch' AND r.owner=? AND r.round_at=?""", (source, round_at)).fetchall()
+            return ({row["post_id"] for row in posts if row["discovered"]},
+                    {row["post_id"] for row in posts if row["accepted"]})
+
+    def interrupt_fetch(self, key: str) -> None:
+        with self._db() as db:
+            db.execute("""UPDATE runs SET state='interrupted',finished_at=?
+                WHERE key=? AND kind='fetch' AND state='running'""", (time.time(), key))
+
     def finish_send_run(self, key: str, state: str, detail: str = "", rpc_started: bool = False) -> None:
         with self._db() as db:
             if rpc_started:
@@ -227,12 +264,16 @@ class MemeStore:
             db.execute("""UPDATE runs SET state=?,detail=?,finished_at=?
                 WHERE key=? AND kind='send' AND state='running'""", (state, detail[:500], time.time(), key))
 
-    def finish_fetch(self, key: str, source: str, pages: int, reason: str, error: str = "") -> int:
+    def finish_fetch(self, key: str, source: str, pages: int, reason: str, error: str = "", retry_at: float = 0) -> int:
         with self._db() as db:
             run = db.execute("SELECT added FROM runs WHERE key=?", (key,)).fetchone()
             added = run[0] if run else 0
             db.execute("INSERT INTO sources VALUES (?,?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET last_run_at=excluded.last_run_at,added=excluded.added,pages=excluded.pages,reason=excluded.reason,error=excluded.error", (source, time.time(), added, pages, reason, error[:500]))
-            db.execute("UPDATE runs SET state=?,detail=?,finished_at=? WHERE key=?", ("failed" if error else "done", f"{reason}: {error}"[:500], time.time(), key))
+            state = "done" if reason in {"end", "expired", "history", "limit"} else "failed"
+            if reason in {"storage", "rejected"}:
+                state = "stopped"
+            db.execute("UPDATE runs SET state=?,detail=?,finished_at=?,retry_at=? WHERE key=?",
+                       (state, f"{reason}: {error}"[:500], time.time(), retry_at, key))
             return added
 
     @staticmethod
@@ -277,7 +318,7 @@ class MemeStore:
         orphaned = """NOT EXISTS(SELECT 1 FROM items i WHERE i.digest=assets.digest)
             AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.digest=assets.digest)"""
         with self._db() as db:
-            db.execute("DELETE FROM runs WHERE state<>'running' AND finished_at<?", (cutoff,))
+            db.execute("DELETE FROM runs WHERE state<>'running' AND finished_at<? AND retry_at<=?", (cutoff, time.time()))
             db.execute("DELETE FROM sources WHERE last_run_at<?", (cutoff,))
             # 一张图可能被新旧帖子共同引用。已领取的图片及其引用留到任务收尾。
             db.execute("""DELETE FROM items
@@ -352,7 +393,9 @@ class MemeStore:
                 db.execute("""INSERT INTO assets VALUES (?,?,?,?,?,?) ON CONFLICT(digest)
                     DO UPDATE SET path=excluded.path,size=excluded.size,mime=excluded.mime,state='available'""", (digest, relative, len(raw), mime, "available", time.time()))
                 db.execute("UPDATE items SET state='ready',digest=?,error='' WHERE id=?", (digest, item_id))
-                # X 随图片入库在同一事务内累计，按群建立投递记录不重复计数。
+                # 按帖记录额度，避免重启、分页重试或同帖多图重复计数。
+                db.execute("""INSERT INTO fetch_posts(run_key,post_id,accepted) VALUES (?,?,1)
+                    ON CONFLICT(run_key,post_id) DO UPDATE SET accepted=1""", (run_key, item_key[1]))
                 db.execute("UPDATE runs SET added=added+1 WHERE key=?", (run_key,))
                 self._sync_targets(db, targets, sources, cutoff, queue_cap)
                 return True
@@ -440,14 +483,29 @@ class MemeStore:
     def stats(self, target: str, sources: list[str], cutoff: float) -> dict[str, Any]:
         with self._db() as db:
             counts: dict[str, int] = {}
+            pending_posts = 0
             if sources:
-                rows = db.execute(f"""SELECT d.state,COUNT(*) FROM deliveries d WHERE d.target=?
-                    AND EXISTS(SELECT 1 FROM items i JOIN posts p USING(source,post_id)
-                        WHERE i.digest=d.digest AND i.source IN ({self._placeholders(sources)}) AND p.published_at>=?)
+                rows = db.execute(f"""SELECT d.state,COUNT(DISTINCT d.digest),COUNT(DISTINCT i.post_id)
+                    FROM deliveries d JOIN items i USING(digest) JOIN posts p USING(source,post_id)
+                    WHERE d.target=? AND i.source IN ({self._placeholders(sources)}) AND p.published_at>=?
                     GROUP BY d.state""", [target, *sources, cutoff])
-                counts = {row[0]: row[1] for row in rows}
+                for state, images, posts in rows:
+                    counts[state] = images
+                    if state == "pending":
+                        pending_posts = posts
+            progress = {}
+            for source in sources:
+                row = db.execute("""SELECT round_at,state,
+                    (SELECT COUNT(*) FROM runs WHERE kind='fetch' AND owner=r.owner AND round_at=r.round_at) AS attempts,
+                    (SELECT MAX(finished_at) FROM runs WHERE kind='fetch' AND owner=r.owner AND state='done') AS last_success,
+                    (SELECT MAX(retry_at) FROM runs WHERE kind='fetch' AND owner=r.owner) AS retry_at
+                    FROM runs r WHERE kind='fetch' AND owner=? ORDER BY scheduled_at DESC LIMIT 1""", (source,)).fetchone()
+                if row:
+                    progress[source] = dict(row)
             return {
                 "counts": counts,
+                "pending_posts": pending_posts,
+                "progress": progress,
                 "storage": db.execute("SELECT COALESCE(SUM(size),0) FROM assets WHERE state='available'").fetchone()[0],
                 "sources": [dict(row) for row in db.execute("SELECT * FROM sources ORDER BY source") if row["source"] in sources],
                 "last_send": dict(row) if (row := db.execute("SELECT state,finished_at,detail FROM runs WHERE kind='send' AND owner=? ORDER BY scheduled_at DESC LIMIT 1", (target,)).fetchone()) else None,

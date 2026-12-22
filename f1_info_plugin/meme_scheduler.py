@@ -3,12 +3,43 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import asyncio
 
 from .constants import BEIJING_TZ
 from .meme_config import MemeConfig
+
+
+def fetch_plan(times: list[str]) -> dict[int, tuple[int, ...]]:
+    """按北京时间当天的截止分钟，计算每轮允许的提前量。"""
+    minutes = sorted({int(h) * 60 + int(m) for h, m in (value.split(":") for value in times)})
+    plan = {}
+    for index, target in enumerate(minutes):
+        previous = minutes[index - 1] if index else minutes[-1] - 1440
+        gap = target - previous
+        # 窗口左闭右开。短于半小时的轮次只在窗口开始时尝试一次。
+        plan[target] = tuple(lead for lead in (120, 90, 60, 30) if lead <= gap) or (gap,)
+    return plan
+
+
+def next_fetch_slot(plan: dict[int, tuple[int, ...]], now: datetime, *,
+                    closed_round: float | None = None, retry_at: float = 0) -> tuple[datetime, datetime]:
+    """返回严格晚于 now 的首次尝试时刻及所属轮次的截止时刻。"""
+    start = datetime.fromtimestamp(retry_at, BEIJING_TZ) if retry_at > now.timestamp() else now
+    midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    # 例如仅配置 00:00，今晚 23:45 的下一次尝试已属于后天的轮次。
+    for offset in range(3):
+        day = midnight + timedelta(days=offset)
+        for minute, leads in plan.items():
+            target = day + timedelta(minutes=minute)
+            if target <= start or target.timestamp() == closed_round:
+                continue
+            for lead in leads:
+                due = target - timedelta(minutes=lead)
+                if due > now and due.timestamp() >= retry_at:
+                    return due, target
+    raise ValueError("Meme 缺少有效采集时点")
 
 
 class MemeSchedulerMixin:
@@ -39,19 +70,27 @@ class MemeSchedulerMixin:
     async def _meme_clock(self, kind: str, config: MemeConfig) -> None:
         send_jobs = [(job, job.effective_times) for job in config.send_jobs if job.enabled] if kind == "send" else []
         times = config.fetch_times if kind == "fetch" else sorted({value for _, job_times in send_jobs for value in job_times})
+        plan = fetch_plan(times) if kind == "fetch" else {}
         while times and not self._meme_stop.is_set():
             now = datetime.now(BEIJING_TZ)
             # 定时循环只计算未来时点，配置保存时的空队列补采由业务层单独检查。
-            due = min(self._next_scheduled_run(value, now) for value in times)
+            if kind == "fetch":
+                due, target = next_fetch_slot(plan, now)
+            else:
+                due = min(self._next_scheduled_run(value, now) for value in times)
+                target = None
             if not await self._meme_wait_until(due):
                 return
             # 进程挂起或系统时间跳变后，不补发旧时段。
-            if (datetime.now(BEIJING_TZ) - due).total_seconds() > 60:
+            woke = datetime.now(BEIJING_TZ)
+            if (woke - due).total_seconds() > 60 or (target is not None and woke >= target):
                 self.ctx.logger.warning("F1 Meme 跳过错过的 %s 时段：%s", kind, due.isoformat())
                 continue
             if kind == "fetch":
                 for source in config.source_names:
-                    self._launch_meme_worker(lambda source=source, due=due: self._meme_fetch(source, due, config), kind)
+                    self._launch_meme_worker(
+                        lambda source=source, due=due, target=target: self._meme_fetch(source, due, config, target), kind,
+                    )
             else:
                 for job, job_times in send_jobs:
                     if due.strftime("%H:%M") in job_times:

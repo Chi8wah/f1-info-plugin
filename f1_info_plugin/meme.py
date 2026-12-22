@@ -13,10 +13,13 @@ import hashlib
 import time
 
 from .constants import BEIJING_TZ, MAISAKA_SELF_HISTORY_OPTIONS
-from .meme_client import FETCH_BUDGET_SECONDS, FxEmbedClient, MemeClientError, MemeTimeline, MemeTimelineRetryExhausted
+from .meme_client import (
+    FETCH_BUDGET_SECONDS, FxEmbedClient, MemeClientError, MemeRequestRejected, MemeRetryAfter,
+    MemeTimeline, MemeTimelineUnavailable,
+)
 from .meme_config import MemeConfig, MemeSendJobConfig
 from .meme_images import MAX_BATCH_IMAGES, encode_meme_image, image_send_limits
-from .meme_scheduler import MemeSchedulerMixin
+from .meme_scheduler import MemeSchedulerMixin, fetch_plan, next_fetch_slot
 from .meme_store import SEND_FAILURE_DETAIL, MemeItemKey, MemeStorageFull, MemeStore
 
 
@@ -24,6 +27,7 @@ _STOP_LABELS = {
     "limit": "达到帖子上限", "history": "遇到历史帖子", "end": "来源已结束",
     "timeout": "总耗时已到", "pagination": "分页未推进", "storage": "存储已满",
     "error": "采集失败", "cancelled": "任务已停止", "expired": "已到有效期边界",
+    "rejected": "上游拒绝请求", "retry_after": "等待上游允许重试",
 }
 _SEND_LABELS = {"sent": "成功", "failed": "失败", "uncertain": "结果不明", "empty": "队列为空", "skipped": "已跳过", "running": "发送中", "interrupted": "已中断"}
 
@@ -97,9 +101,8 @@ class MemeMixin(MemeSchedulerMixin):
             lock = self._meme_fetch_locks.get(source)
             if lock is not None and lock.locked():
                 continue
-            # 补采复用常规采集的帖子上限、去重和下载预算，用保存时刻区分当天的定时任务。
-            self._launch_meme_worker(lambda source=source, due=now: self._meme_fetch(source, due, config), "fetch")
-            self.ctx.logger.info("F1 Meme 配置保存后补采：@%s 有群队列为空，已过当天最后一次采集时间 %s", source, last_fetch.strftime("%H:%M"))
+            # 补采归属当天最后一轮，已成功的账号不能因为重复保存再采一次。
+            self._launch_meme_worker(lambda source=source: self._meme_fetch(source, now, config, last_fetch), "fetch")
 
     async def _meme_maintain(self, config: MemeConfig) -> None:
         cutoff = time.time() - config.max_age_days * 86400
@@ -140,31 +143,45 @@ class MemeMixin(MemeSchedulerMixin):
             if accepted:
                 collected_posts.add(item["post_id"])
 
-    async def _meme_fetch(self, source: str, due: datetime, config: MemeConfig) -> None:
+    async def _meme_fetch(self, source: str, due: datetime, config: MemeConfig, target: datetime | None = None) -> None:
         lock = self._meme_fetch_locks.setdefault(source, asyncio.Lock())
         if lock.locked() or self._meme_stop.is_set() or not self._meme_enabled():
             return
         async with lock:
-            key = f"fetch:{source}:{due.isoformat()}"
-            if not await self._meme_db("start_run", key, "fetch", source, due.timestamp()):
+            target = target or due
+            key = f"fetch:{source}:{target.isoformat()}:{due.isoformat()}"
+            try:
+                progress = await self._meme_db("start_fetch", key, source, due.timestamp(), target.timestamp())
+            except asyncio.CancelledError:
+                # _meme_db 会先等待 SQLite 操作提交，热更新不能留下阻塞整轮的 running 记录。
+                await self._meme_db("interrupt_fetch", key)
+                raise
+            if progress is None:
                 return
+            discovered, collected_posts = progress
             limit = config.fetch_post_limit
-            self.ctx.logger.info("F1 Meme 采集开始：@%s 计划时间=%s 本轮上限=%s 帖", source, due.strftime("%Y-%m-%d %H:%M:%S"), limit)
+            self.ctx.logger.info("F1 Meme 采集开始：@%s 轮次=%s 尝试时间=%s 本轮已采=%s/%s 帖", source,
+                                 target.strftime("%Y-%m-%d %H:%M"), due.strftime("%Y-%m-%d %H:%M:%S"), len(collected_posts), limit)
             pages = 0
+            retry_at = 0.0
             reason, error = "end", ""
             cutoff = time.time() - config.max_age_days * 86400
-            deadline = time.monotonic() + FETCH_BUDGET_SECONDS
+            budget = FETCH_BUDGET_SECONDS
+            if target > due:
+                budget = min(budget, (target - due).total_seconds())
+            deadline = time.monotonic() + budget
             attempted: set[MemeItemKey] = set()
-            collected_posts: set[str] = set()
             try:
                 await self._meme_maintain(config)
-                # 固定本轮开始前的历史集合，本轮响应内或页间重复不算历史边界。
-                known = await self._meme_db("known_posts", source)
+                # 上次尝试可能在翻页中途失败，本轮新发现的帖子不能阻断后续翻页。
+                known = await self._meme_db("known_posts", source) - discovered
                 # 待重试图片已按帖排列，与时间线的新帖共享本轮额度。
                 retries = await self._meme_db("pending_items", source, cutoff)
-                for _, items in groupby(retries, key=itemgetter("post_id")):
+                for post_id, items in groupby(retries, key=itemgetter("post_id")):
+                    if len(collected_posts) >= limit and post_id not in collected_posts:
+                        continue
                     await self._meme_collect_post(list(items), key, config, deadline, attempted, collected_posts)
-                    if len(collected_posts) >= limit or self._meme_stop.is_set():
+                    if self._meme_stop.is_set():
                         break
                 cursor: str | None = None
                 timeline: MemeTimeline = "media"
@@ -176,10 +193,10 @@ class MemeMixin(MemeSchedulerMixin):
                 while len(collected_posts) < limit and not self._meme_stop.is_set():
                     try:
                         page = await client.page(source, cursor, deadline, timeline=timeline)
-                    except MemeTimelineRetryExhausted as exc:
+                    except MemeTimelineUnavailable as exc:
                         if timeline == "statuses":
                             raise
-                        self.ctx.logger.warning("F1 Meme 媒体时间线重试耗尽，改查普通时间线：@%s %s", source, exc)
+                        self.ctx.logger.warning("F1 Meme 媒体时间线暂不可用，改查普通时间线：@%s %s", source, exc)
                         # 两种时间线各自分页。本轮的历史快照和已尝试图片继续参与去重。
                         timeline, cursor = "statuses", None
                         cursors.clear()
@@ -205,7 +222,7 @@ class MemeMixin(MemeSchedulerMixin):
                     for post in eligible_posts:
                         if len(collected_posts) >= limit or self._meme_stop.is_set():
                             break
-                        await self._meme_db("record_post", source, post)
+                        await self._meme_db("record_post", source, post, key)
                         items = await self._meme_db("pending_items", source, cutoff, post.post_id)
                         await self._meme_collect_post(items, key, config, deadline, attempted, collected_posts)
                     if len(collected_posts) >= limit or self._meme_stop.is_set():
@@ -230,13 +247,17 @@ class MemeMixin(MemeSchedulerMixin):
                 self.ctx.logger.info("F1 Meme 采集取消：@%s 新增图片=%s 张 页数=%s", source, added, pages)
                 raise
             except TimeoutError:
-                reason, error = "timeout", "本轮采集超过总耗时限制"
+                reason, error = "timeout", "本次采集超过总耗时限制"
+            except MemeRetryAfter as exc:
+                reason, error, retry_at = "retry_after", str(exc), exc.retry_at
+            except MemeRequestRejected as exc:
+                reason, error = "rejected", str(exc)
             except MemeStorageFull as exc:
                 reason, error = "storage", str(exc)
             except Exception as exc:
                 reason, error = "error", str(exc)
                 self.ctx.logger.exception("F1 Meme 账号采集失败：%s", source)
-            added = await self._meme_db("finish_fetch", key, source, pages, reason, error)
+            added = await self._meme_db("finish_fetch", key, source, pages, reason, error, retry_at)
             log = self.ctx.logger.warning if error else self.ctx.logger.info
             log("F1 Meme 采集结束：@%s 有图帖子=%s/%s 新增图片=%s 张 页数=%s 原因=%s 错误=%s",
                 source, len(collected_posts), limit, added, pages, _STOP_LABELS.get(reason, reason), error or "无")
@@ -385,11 +406,11 @@ class MemeMixin(MemeSchedulerMixin):
         data = await self._meme_db("stats", job.target_key, config.source_names, time.time() - config.max_age_days * 86400)
         counts = data["counts"]
         now = datetime.now(BEIJING_TZ)
-        next_fetch = min(self._next_scheduled_run(value, now) for value in config.fetch_times)
+        plan = fetch_plan(config.fetch_times)
         send_times = job.effective_times
         next_send = min(self._next_scheduled_run(value, now) for value in send_times)
-        lines = ["F1 Meme 状态", f"待发送：{counts.get('pending', 0)} 张；结果不明：{counts.get('uncertain', 0)}；失败：{counts.get('failed', 0)}",
-                 f"每账号每轮有图帖子上限：{config.fetch_post_limit} 帖", f"下次采集：{next_fetch:%m-%d %H:%M}；本群下次发送：{next_send:%m-%d %H:%M}（北京时间）",
+        lines = ["F1 Meme 状态", f"待发送：{data['pending_posts']} 帖，共 {counts.get('pending', 0)} 张；结果不明：{counts.get('uncertain', 0)}；失败：{counts.get('failed', 0)}",
+                 f"每账号每轮有图帖子上限：{config.fetch_post_limit} 帖", f"本群下次发送：{next_send:%m-%d %H:%M}（北京时间）",
                  f"本群发送规则：{job.schedule_description}；每天 {len(send_times)} 次，每次一帖",
                  f"图片存储：{data['storage'] / 1024 / 1024:.2f}/{config.max_storage_mb} MiB"]
         statuses = {entry["source"]: entry for entry in data["sources"]}
@@ -400,6 +421,22 @@ class MemeMixin(MemeSchedulerMixin):
             else:
                 stamp = datetime.fromtimestamp(entry["last_run_at"], BEIJING_TZ)
                 lines.append(f"@{source}：{stamp:%m-%d %H:%M}，新增 {entry['added']} 张，{_STOP_LABELS.get(entry['reason'], entry['reason'])}" + (f"；{entry['error']}" if entry["error"] else ""))
+            progress = data["progress"].get(source, {})
+            closed_round = None
+            if progress.get("round_at"):
+                target = datetime.fromtimestamp(progress["round_at"], BEIJING_TZ)
+                state = progress["state"]
+                label = {"done": "成功", "stopped": "已停止", "running": "采集中", "interrupted": "已中断"}.get(state, "失败")
+                leads = plan.get(target.hour * 60 + target.minute)
+                total = f"/{len(leads)}" if leads else ""
+                lines.append(f"轮次截止：{target:%m-%d %H:%M}，第 {progress['attempts']}{total} 次尝试{label}")
+                if state in {"done", "stopped"}:
+                    closed_round = progress["round_at"]
+            if progress.get("last_success"):
+                success = datetime.fromtimestamp(progress["last_success"], BEIJING_TZ)
+                lines.append(f"最近成功：{success:%m-%d %H:%M}")
+            attempt, target = next_fetch_slot(plan, now, closed_round=closed_round, retry_at=progress.get("retry_at", 0))
+            lines.append(f"下次尝试：{attempt:%m-%d %H:%M}（截止 {target:%m-%d %H:%M}）")
         last = data["last_send"]
         if last:
             lines.append(f"本群最近发送：{_SEND_LABELS.get(last['state'], last['state'])}" + (f"；{last['detail']}" if last["detail"] else ""))
