@@ -30,7 +30,7 @@ MaiBot SDK v2 插件，用于查询 F1 赛历、赛果，聚合每日重要新�
 
 ### 2. 环境要求
 
-- MaiBot 主程序支持 `1.0.12` 至 `1.4.99`。
+- MaiBot 主程序支持 `1.0.12` 至 `1.5.99`。
 - MaiBot 插件 SDK 支持 `2.7.0` 至 `2.24.99`。
 
 ### 3. 配置
@@ -266,4 +266,7 @@ RSS 源并发抓取，共享 `单次 HTTP 超时 × (重试次数 + 1) + 重试�
 
 ## 许可证
 
-MIT License。详见 `LICENSE`。
+项目作者拥有版权的内容采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)。
+
+随附的 Source Han Sans 和 Titillium Web 字体适用各自的 SIL Open Font License。
+[Source Han Sans 字体许可证](f1_info_plugin/assets/fonts/SourceHanSans-OFL.txt) · [Titillium Web 字体许可证](f1_info_plugin/assets/fonts/TitilliumWeb-OFL.txt)

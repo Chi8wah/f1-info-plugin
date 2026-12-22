@@ -1,14 +1,14 @@
 {
   "manifest_version": 2,
   "id": "chi8wah.f1-info-plugin",
-  "version": "1.5.7",
+  "version": "1.5.8",
   "name": "F1 资讯插件",
   "description": "查询 F1 赛历、赛果和新闻，定时采集发送 F1 Meme，并向模型注入可编辑的车手群聊上下文。",
   "author": {
     "name": "chi8wah",
     "url": "https://github.com/Chi8wah"
   },
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.0",
   "urls": {
     "repository": "https://github.com/Chi8wah/f1-info-plugin",
     "homepage": "https://github.com/Chi8wah/f1-info-plugin",
@@ -17,7 +17,7 @@
   },
   "host_application": {
     "min_version": "1.0.12",
-    "max_version": "1.4.99"
+    "max_version": "1.5.99"
   },
   "sdk": {
     "min_version": "2.7.0",
